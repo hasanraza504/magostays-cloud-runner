@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""cloud-run: run work on GitHub's hosted runners through a public, silent harness repository.
+
+The harness clones the source with a read-only deploy key, runs a recipe over N shards, and
+uploads each shard's result encrypted with age for this machine. Public logs show exit codes
+only. Nothing here needs a server secret on GitHub.
+
+  cloud-run run REPO RECIPE [--dir PATH | --ref REF] [--shards N] [--os IMG] [--node V]
+                [--timeout MIN] [--out DIR] [--json] [--runner NAME] [-- ARGS...]
+  cloud-run add-source REPO [--runner NAME] [--force]   deploy key + harness secret
+  cloud-run logs RUN_ID [--runner NAME]                  decrypted step output
+  cloud-run runners                                      configured harnesses
+
+Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite. Config:
+~/.config/cloud-runner/runners.json.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+CONFIG = os.path.expanduser("~/.config/cloud-runner/runners.json")
+IDENTITY = "Hasan Raza", "hasan@instafarms.in"
+_tokens = {}
+
+
+def die(msg, code=2):
+    print(f"cloud-run: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def runner_config(name):
+    try:
+        cfg = json.load(open(CONFIG))
+    except FileNotFoundError:
+        die(f"no {CONFIG}; run the harness's client/install.sh")
+    name = name or cfg["default"]
+    if name not in cfg["runners"]:
+        die(f"no runner {name!r}; have {', '.join(cfg['runners'])}")
+    r = dict(cfg["runners"][name], name=name)
+    r["key"] = os.path.expanduser(r["key"])
+    return r
+
+
+def token(user):
+    if user not in _tokens:
+        p = subprocess.run(["gh", "auth", "token", "--user", user], capture_output=True, text=True)
+        if p.returncode:
+            die(f"gh has no login for {user}: gh auth login")
+        _tokens[user] = p.stdout.strip()
+    return _tokens[user]
+
+
+def gh(args, user, check=True, stdin=None):
+    env = dict(os.environ, GH_TOKEN=token(user))
+    p = subprocess.run(["gh", *args], env=env, capture_output=True, text=True, input=stdin)
+    if check and p.returncode:
+        die(f"gh {' '.join(args[:3])}: {p.stderr.strip()[:300]}")
+    return p
+
+
+def gh_users():
+    p = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+    return re.findall(r"account (\S+)", p.stdout + p.stderr)
+
+
+def user_with(repo, perm):
+    """A logged-in gh account with `perm` (push/admin) on repo."""
+    for u in gh_users():
+        p = gh(["api", f"repos/{repo}", "-q", f".permissions.{perm}"], u, check=False)
+        if p.stdout.strip() == "true":
+            return u
+    return None
+
+
+def git(d, *args, env=None):
+    p = subprocess.run(["git", "-C", d, *args], capture_output=True, text=True, env=env)
+    if p.returncode:
+        die(f"git {' '.join(args[:2])}: {p.stderr.strip()[:300]}")
+    return p.stdout.strip()
+
+
+def repo_of(d):
+    url = git(d, "remote", "get-url", "origin")
+    m = re.search(r"github\.com[:/](.+?)(\.git)?$", url)
+    if not m:
+        die(f"{d}: origin is not a GitHub repository")
+    return m.group(1)
+
+
+def snapshot(d, repo, rid):
+    """The commit to run: HEAD when it is clean and on GitHub; otherwise a snapshot commit of the
+    worktree pushed to refs/cloud-runner/<rid> (deleted afterwards)."""
+    head = git(d, "rev-parse", "HEAD")
+    dirty = git(d, "status", "--porcelain", "--untracked-files=normal")
+    pusher = user_with(repo, "push")
+    on_github = pusher and gh(["api", f"repos/{repo}/commits/{head}", "-q", ".sha"], pusher, check=False).returncode == 0
+    if not dirty and on_github:
+        return head, None, None
+    if not pusher:
+        die(f"{d} has local changes or unpushed commits, and no gh login can push to {repo}")
+    with tempfile.TemporaryDirectory() as t:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(t, "index"),
+                   GIT_AUTHOR_NAME=IDENTITY[0], GIT_AUTHOR_EMAIL=IDENTITY[1],
+                   GIT_COMMITTER_NAME=IDENTITY[0], GIT_COMMITTER_EMAIL=IDENTITY[1])
+        git(d, "read-tree", "HEAD", env=env)
+        git(d, "add", "-A", env=env)
+        tree = git(d, "write-tree", env=env)
+        commit = git(d, "commit-tree", tree, "-p", head, "-m", f"cloud-run snapshot {rid}", env=env)
+    ref = f"refs/cloud-runner/{rid}"
+    url = f"https://x-access-token:{token(pusher)}@github.com/{repo}.git"
+    git(d, "push", "-q", url, f"{commit}:{ref}")
+    return ref, (url, ref), commit
+
+
+def unpack(path, key, dest):
+    os.makedirs(dest, exist_ok=True)
+    dec = subprocess.run(["age", "-d", "-i", key, path], capture_output=True)
+    if dec.returncode:
+        die(f"cannot decrypt {path}: {dec.stderr.decode()[:200]}")
+    tgz = os.path.join(dest, ".tgz")
+    open(tgz, "wb").write(dec.stdout)
+    with tarfile.open(tgz) as t:
+        t.extractall(dest, filter="data")
+    os.remove(tgz)
+
+
+def summarize(out, shards):
+    s = {"shards": [], "failed_tests": [], "tests": {"total": 0, "failed": 0}, "type_errors": None}
+    for n in shards:
+        d = os.path.join(out, f"shard-{n}")
+        meta = json.load(open(os.path.join(d, "meta.json"))) if os.path.exists(os.path.join(d, "meta.json")) else {"shard": n, "exit": None}
+        s["shards"].append(meta)
+        for name in ("jest.json", "vitest.json"):
+            f = os.path.join(d, name)
+            if not os.path.exists(f):
+                continue
+            rep = json.load(open(f))
+            s["tests"]["total"] += rep.get("numTotalTests", 0)
+            s["tests"]["failed"] += rep.get("numFailedTests", 0)
+            for tr in rep.get("testResults", []):
+                file = os.path.relpath(tr.get("name", tr.get("testFilePath", "")), "/home/runner/work") if tr.get("name") else ""
+                file = re.sub(r"^[^/]+/[^/]+/src/", "", file)
+                for a in tr.get("assertionResults", []):
+                    if a.get("status") == "failed":
+                        s["failed_tests"].append(f"{file} › {a.get('fullName') or a.get('title')}")
+                if tr.get("status") == "failed" and not any(a.get("status") == "failed" for a in tr.get("assertionResults", [])):
+                    s["failed_tests"].append(f"{file} › {(tr.get('message') or 'failed to run').strip().splitlines()[0][:200]}")
+        f = os.path.join(d, "tsc.txt")
+        if os.path.exists(f):
+            errs = [l for l in open(f) if "error TS" in l]
+            s["type_errors"] = (s["type_errors"] or 0) + len(errs)
+            s.setdefault("type_error_lines", []).extend(l.strip() for l in errs)
+    return s
+
+
+def cmd_run(a):
+    r = runner_config(a.runner)
+    rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    if a.ref:
+        repo, ref, cleanup = a.repo, a.ref, None
+    else:
+        d = os.path.abspath(a.dir or ".")
+        repo = a.repo if a.repo != "." else repo_of(d)
+        ref, cleanup, _ = snapshot(d, repo, rid)
+    shards = list(range(1, a.shards + 1))
+    args = " ".join(a.args).strip()
+    started = time.time()
+    print(f"cloud-run {rid}: {repo}@{ref[:40]} recipe={a.recipe} shards={a.shards} os={a.os}", file=sys.stderr)
+    fields = {"repo": repo, "ref": ref, "recipe": a.recipe, "args": args, "shards": json.dumps(shards),
+              "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid}
+    try:
+        cmd = ["workflow", "run", "run.yml", "-R", r["harness"]]
+        for k, v in fields.items():
+            cmd += ["-f", f"{k}={v}"]
+        gh(cmd, r["gh_user"])
+        run_id = None
+        for _ in range(60):
+            runs = json.loads(gh(["run", "list", "-R", r["harness"], "-w", "run.yml", "-L", "30",
+                                  "--json", "databaseId,displayTitle"], r["gh_user"]).stdout)
+            run_id = next((x["databaseId"] for x in runs if x["displayTitle"] == rid), None)
+            if run_id:
+                break
+            time.sleep(3)
+        if not run_id:
+            die("the dispatched run did not appear")
+        print(f"cloud-run {rid}: run https://github.com/{r['harness']}/actions/runs/{run_id}", file=sys.stderr)
+        last = None
+        while True:
+            v = json.loads(gh(["run", "view", str(run_id), "-R", r["harness"], "--json", "status,conclusion,jobs"],
+                              r["gh_user"]).stdout)
+            jobs = v.get("jobs", [])
+            done = sum(1 for j in jobs if j["status"] == "completed")
+            state = (v["status"], done, len(jobs))
+            if state != last:
+                print(f"  {int(time.time() - started)}s {v['status']}: {done}/{len(jobs) or a.shards} shards done", file=sys.stderr)
+                last = state
+            if v["status"] == "completed":
+                break
+            time.sleep(10)
+        out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))
+        with tempfile.TemporaryDirectory() as t:
+            gh(["run", "download", str(run_id), "-R", r["harness"], "-D", t], r["gh_user"], check=False)
+            for f in glob.glob(os.path.join(t, "result-*", "result.tgz.age")):
+                n = os.path.basename(os.path.dirname(f)).split("-", 1)[1]
+                unpack(f, r["key"], os.path.join(out, f"shard-{n}"))
+            for f in glob.glob(os.path.join(t, "silent-log-*", "silent-log.tgz.age")):
+                name = os.path.basename(os.path.dirname(f))
+                tmp = os.path.join(out, "logs", name)
+                unpack(f, r["key"], tmp)
+                if os.path.exists(os.path.join(tmp, "log")):
+                    shutil.move(os.path.join(tmp, "log"), os.path.join(out, "logs", name + ".log"))
+                shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        if cleanup:
+            subprocess.run(["git", "push", "-q", cleanup[0], f":{cleanup[1]}"], capture_output=True)
+    s = summarize(out, shards)
+    s.update(run_id=run_id, run=rid, repo=repo, ref=ref, recipe=a.recipe, out=out,
+             seconds=int(time.time() - started), conclusion=v.get("conclusion"))
+    ok = all(x.get("exit") == 0 for x in s["shards"])
+    if a.json:
+        print(json.dumps(s, indent=1))
+    else:
+        for x in s["shards"]:
+            print(f"shard {x.get('shard')}: exit {x.get('exit')} in {x.get('seconds', '?')}s")
+        if s["tests"]["total"]:
+            print(f"tests: {s['tests']['failed']} failed of {s['tests']['total']}")
+            for t in s["failed_tests"][:50]:
+                print(f"FAIL {t}")
+        if s["type_errors"] is not None:
+            print(f"type errors: {s['type_errors']}")
+            for l in s.get("type_error_lines", [])[:30]:
+                print(f"TYPE {l}")
+        if not ok:
+            for f in sorted(glob.glob(os.path.join(out, "logs", "*.log")))[:4]:
+                tail = open(f, errors="replace").read().splitlines()[-15:]
+                print(f"--- {os.path.basename(f)} (last lines)")
+                print("\n".join(tail))
+        print(f"RESULT: {'PASS' if ok else 'FAIL'} · {s['seconds']}s · results in {out}")
+    sys.exit(0 if ok else 1)
+
+
+def cmd_add_source(a):
+    r = runner_config(a.runner)
+    secret = "SRC_KEY_" + re.sub(r"[^A-Z0-9]", "_", a.repo.upper())
+    have = gh(["secret", "list", "-R", r["harness"], "--json", "name", "-q", ".[].name"], r["gh_user"]).stdout.split()
+    if secret in have and not a.force:
+        print(f"{a.repo}: already a source of {r['harness']} ({secret}); --force replaces its key")
+        return
+    if gh(["api", f"repos/{a.repo}", "-q", ".private"], r["gh_user"], check=False).stdout.strip() == "false":
+        print(f"{a.repo} is public: the harness reads it without a key")
+        return
+    admin = user_with(a.repo, "admin")
+    if not admin:
+        die(f"no gh login is an admin of {a.repo}; a deploy key needs admin")
+    with tempfile.TemporaryDirectory() as t:
+        key = os.path.join(t, "key")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{r['harness']} read-only", "-f", key], check=True)
+        gh(["repo", "deploy-key", "add", key + ".pub", "-R", a.repo, "-t", f"{r['harness']} (read-only)"], admin)
+        gh(["secret", "set", secret, "-R", r["harness"]], r["gh_user"], stdin=open(key).read())
+    print(f"{a.repo}: read-only deploy key added (as {admin}); harness secret {secret} set")
+
+
+def cmd_logs(a):
+    r = runner_config(a.runner)
+    with tempfile.TemporaryDirectory() as t:
+        gh(["run", "download", a.run_id, "-R", r["harness"], "-p", "silent-log-*", "-D", t], r["gh_user"])
+        for f in sorted(glob.glob(os.path.join(t, "*", "silent-log.tgz.age"))):
+            d = os.path.join(t, "x", os.path.basename(os.path.dirname(f)))
+            unpack(f, r["key"], d)
+            print(f"\n######## {os.path.basename(os.path.dirname(f))}")
+            print(open(os.path.join(d, "log"), errors="replace").read())
+
+
+def main():
+    p = argparse.ArgumentParser(prog="cloud-run", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    rp = sub.add_parser("run", help="run a recipe")
+    rp.add_argument("repo", help="owner/name, or . for the repo of --dir")
+    rp.add_argument("recipe")
+    rp.add_argument("--dir", help="worktree to run (local changes included); default .")
+    rp.add_argument("--ref", help="a commit or ref already on GitHub (instead of --dir)")
+    rp.add_argument("--shards", type=int, default=1)
+    rp.add_argument("--os", default="ubuntu-latest")
+    rp.add_argument("--node", default="22")
+    rp.add_argument("--timeout", type=int, default=60)
+    rp.add_argument("--out")
+    rp.add_argument("--json", action="store_true")
+    rp.add_argument("--runner")
+    rp.add_argument("args", nargs=argparse.REMAINDER)
+    ap = sub.add_parser("add-source", help="let the harness read a private repository")
+    ap.add_argument("repo")
+    ap.add_argument("--runner")
+    ap.add_argument("--force", action="store_true")
+    lp = sub.add_parser("logs", help="print a run's decrypted step output")
+    lp.add_argument("run_id")
+    lp.add_argument("--runner")
+    sub.add_parser("runners", help="list configured harnesses")
+    a = p.parse_args()
+    if a.cmd == "run":
+        if a.args and a.args[0] == "--":
+            a.args = a.args[1:]
+        if a.shards < 1 or a.shards > 64:
+            die("--shards must be 1..64")
+        cmd_run(a)
+    elif a.cmd == "add-source":
+        cmd_add_source(a)
+    elif a.cmd == "logs":
+        cmd_logs(a)
+    else:
+        cfg = json.load(open(CONFIG))
+        for n, r in cfg["runners"].items():
+            print(f"{n}{' (default)' if n == cfg['default'] else ''}: {r['harness']} as {r['gh_user']}, key {r['key']}")
+
+
+if __name__ == "__main__":
+    main()
