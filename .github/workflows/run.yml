@@ -28,9 +28,9 @@ on:
         required: false
         default: ubuntu-latest
       node:
-        description: Node.js version, or none
+        description: Node.js version, auto (the source's .nvmrc, .node-version or engines.node), or none
         required: false
-        default: "22"
+        default: auto
       timeout:
         description: minutes per shard
         required: false
@@ -110,18 +110,34 @@ jobs:
           ssh-key: ${{ secrets[steps.src.outputs.secret] }}
           path: src
           persist-credentials: false
+      - name: Pick the Node.js version
+        id: node
+        env:
+          WANT: ${{ inputs.node }}
+        run: |
+          v="$WANT"
+          if [ "$v" = auto ]; then
+            for f in src/.nvmrc src/.node-version; do
+              if [ -f "$f" ]; then v=$(tr -d ' v\n\r' < "$f"); break; fi
+            done
+          fi
+          if [ "$v" = auto ] && [ -f src/package.json ]; then
+            v=$(python3 -c 'import json, re; e = json.load(open("src/package.json")).get("engines", {}).get("node", ""); m = re.fullmatch(r"[~^=v ]*(\d+(\.\d+){0,2})", e.strip()); print(m.group(1) if m else "22")')
+          fi
+          [ "$v" = auto ] && v=22
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       - name: Set up Node.js
-        if: inputs.node != 'none' && hashFiles('src/package-lock.json') != ''
+        if: steps.node.outputs.version != 'none' && hashFiles('src/package-lock.json') != ''
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ inputs.node }}
+          node-version: ${{ steps.node.outputs.version }}
           cache: npm
           cache-dependency-path: src/package-lock.json
       - name: Set up Node.js (no lockfile)
-        if: inputs.node != 'none' && hashFiles('src/package-lock.json') == ''
+        if: steps.node.outputs.version != 'none' && hashFiles('src/package-lock.json') == ''
         uses: actions/setup-node@v4
         with:
-          node-version: ${{ inputs.node }}
+          node-version: ${{ steps.node.outputs.version }}
       - name: Run the recipe
         id: recipe
         env:

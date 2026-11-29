@@ -290,12 +290,11 @@ def main():
     rp.add_argument("--ref", help="a commit or ref already on GitHub (instead of --dir)")
     rp.add_argument("--shards", type=int, default=1)
     rp.add_argument("--os", default="ubuntu-latest")
-    rp.add_argument("--node", default="22")
+    rp.add_argument("--node", default="auto", help="Node.js version, auto (from the source) or none")
     rp.add_argument("--timeout", type=int, default=60)
     rp.add_argument("--out")
     rp.add_argument("--json", action="store_true")
     rp.add_argument("--runner")
-    rp.add_argument("args", nargs=argparse.REMAINDER)
     ap = sub.add_parser("add-source", help="let the harness read a private repository")
     ap.add_argument("repo")
     ap.add_argument("--runner")
@@ -304,10 +303,14 @@ def main():
     lp.add_argument("run_id")
     lp.add_argument("--runner")
     sub.add_parser("runners", help="list configured harnesses")
-    a = p.parse_args()
+    argv = sys.argv[1:]
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    a = p.parse_args(argv)
+    a.args = extra
     if a.cmd == "run":
-        if a.args and a.args[0] == "--":
-            a.args = a.args[1:]
         if a.shards < 1 or a.shards > 64:
             die("--shards must be 1..64")
         cmd_run(a)

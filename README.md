@@ -32,6 +32,6 @@ there come back), `ARGS`, `SHARD_INDEX` and `SHARD_TOTAL` set.
 ## Inputs
 
 `repo`, `ref`, `recipe`, `args`, `shards` (a JSON list), `os` (`ubuntu-latest`, `macos-26`, …),
-`node` (a version or `none`), `timeout` (minutes per shard), `correlation` (the run name).
+`node` (a version, `auto` or `none`), `timeout` (minutes per shard), `correlation` (the run name).
 Variables: `RESULT_RECIPIENT`, `SILENT_LOG_RECIPIENT` (age public keys). Secrets:
 `SRC_KEY_<OWNER>_<REPO>` (read-only deploy keys, set by `cloud-run add-source`).
