@@ -114,11 +114,20 @@ jobs:
           # one is read with the job token.
           ssh-key: ${{ secrets[steps.src.outputs.secret] }}
           path: src
-          persist-credentials: false
-          # jarvis-ci suites read the history (the secrets suites scan every commit, and
-          # .gitleaks.toml names findings by the commit that brought them); other recipes need
-          # only the tree.
-          fetch-depth: ${{ inputs.recipe == 'suite' && '0' || '1' }}
+          # Kept only for the history fetch below, which removes it again.
+          persist-credentials: ${{ inputs.recipe == 'suite' }}
+      - name: Fetch the history
+        # jarvis-ci suites read the history: the secrets suites scan every commit, and
+        # .gitleaks.toml names findings by the commit that brought them. checkout's own
+        # fetch-depth 0 does not fetch a snapshot ref (refs/cloud-runner/*), so the shallow
+        # checkout is deepened here, and the credential is removed before any recipe runs.
+        if: inputs.recipe == 'suite'
+        run: |
+          git -C src fetch --quiet --unshallow origin || git -C src fetch --quiet --deepen=1000000 origin || echo "history fetch failed; the suite sees the tree only"
+          key=$(git -C src config --get core.sshCommand | sed -nE 's/.* -i "?([^" ]+)"?.*/\1/p' || true)
+          git -C src config --unset-all core.sshCommand || true
+          git -C src config --unset-all http.https://github.com/.extraheader || true
+          if [ -n "$key" ]; then rm -f "$key"; fi
       - name: Pick the Node.js version
         id: node
         env:
