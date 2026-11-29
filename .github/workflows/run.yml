@@ -152,7 +152,8 @@ jobs:
             src/node_modules
             src/apps/*/node_modules
             src/packages/*/node_modules
-          key: nm-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json') }}
+            src/tools/*/node_modules
+          key: nm2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json', 'src/tools/*/package-lock.json') }}
       - name: Restore the build cache
         id: bc
         if: inputs.cache != 'off'
@@ -218,6 +219,7 @@ jobs:
             src/node_modules
             src/apps/*/node_modules
             src/packages/*/node_modules
+            src/tools/*/node_modules
           key: ${{ steps.nm.outputs.cache-primary-key }}
       - name: Encrypt the result
         if: always()
