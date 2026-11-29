@@ -7,4 +7,6 @@ export TZ="${TZ:-UTC}"
 # Jest workers get a 5 GB heap (two fit in the runner's 16 GB): the default ran a large generated
 # suite out of memory on the ios and android projects. JEST_HEAP_MB overrides.
 export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=${JEST_HEAP_MB:-5120}"
-bash -c "npx jest --ci --silent --json --outputFile '$OUT/jest.json' --shard '$SHARD_INDEX/$SHARD_TOTAL' --cacheDirectory '$CACHE/jest' --maxWorkers=\${JEST_WORKERS:-2} $ARGS"
+workers="--maxWorkers=${JEST_WORKERS:-2}"
+case " $ARGS " in *" --runInBand "*|*" -i "*|*"--maxWorkers"*|*" -w "*) workers="";; esac
+bash -c "npx jest --ci --silent --json --outputFile /jest.json --shard / --cacheDirectory /jest $workers $ARGS"
