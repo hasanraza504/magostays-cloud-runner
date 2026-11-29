@@ -69,7 +69,15 @@ def token(user):
 
 def gh(args, user, check=True, stdin=None):
     env = dict(os.environ, GH_TOKEN=token(user))
-    p = subprocess.run(["gh", *args], env=env, capture_output=True, text=True, input=stdin)
+    for _ in range(4):
+        p = subprocess.run(["gh", *args], env=env, capture_output=True, text=True, input=stdin)
+        if not (p.returncode and "rate limit" in (p.stderr + p.stdout).lower()):
+            break
+        # Out of API calls for this hour: wait for the reset (asking costs no call), then retry.
+        q = subprocess.run(["gh", "api", "rate_limit", "--jq", ".resources.core.reset"], env=env, capture_output=True, text=True)
+        wait = max(5, min(3600, int(q.stdout.strip() or time.time() + 60) - int(time.time()) + 5))
+        print(f"  GitHub API rate limit for {user}: waiting {wait}s for the reset", file=sys.stderr)
+        time.sleep(wait)
     if check and p.returncode:
         die(f"gh {' '.join(args[:3])}: {p.stderr.strip()[:300]}")
     return p
@@ -194,6 +202,9 @@ def mirror_dir(r):
 def release_assets(r):
     p = gh(["api", f"repos/{r['harness']}/releases/tags/cache", "--jq", "[.assets[] | {name, id, size, updated_at}]"],
            r["gh_user"], check=False)
+    if p.returncode and "not found" not in (p.stderr + p.stdout).lower():
+        print(f"  cache: release unavailable ({p.stderr.strip()[:120]}); running without the build cache sync", file=sys.stderr)
+        return {}
     if p.returncode:
         gh(["release", "create", "cache", "-R", r["harness"], "--prerelease", "--title", "Build cache",
             "--notes", "Encrypted build caches written by the runner (age). Unreadable without the owner's key."],
@@ -294,14 +305,20 @@ def cmd_run(a):
             run_id = next((x["databaseId"] for x in runs if x["displayTitle"] == rid), None)
             if run_id:
                 break
-            time.sleep(3)
+            time.sleep(5)
         if not run_id:
             die("the dispatched run did not appear")
         print(f"cloud-run {rid}: run https://github.com/{r['harness']}/actions/runs/{run_id}", file=sys.stderr)
-        last = None
+        last, last_jobs, polls = None, [], 0
         while True:
-            v = json.loads(gh(["run", "view", str(run_id), "-R", r["harness"], "--json", "status,conclusion,jobs"],
+            # status alone while it runs (one API call); the jobs list costs a call per page.
+            fields_ = "status,conclusion" if last and last[0] == "in_progress" and polls % 4 else "status,conclusion,jobs"
+            polls += 1
+            v = json.loads(gh(["run", "view", str(run_id), "-R", r["harness"], "--json", fields_],
                               r["gh_user"]).stdout)
+            if "jobs" not in v:
+                v["jobs"] = last_jobs
+            last_jobs = v["jobs"]
             jobs = v.get("jobs", [])
             done = sum(1 for j in jobs if j["status"] == "completed")
             state = (v["status"], done, len(jobs))
@@ -310,7 +327,7 @@ def cmd_run(a):
                 last = state
             if v["status"] == "completed":
                 break
-            time.sleep(10)
+            time.sleep(30)
         out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))
         with tempfile.TemporaryDirectory() as t:
             gh(["run", "download", str(run_id), "-R", r["harness"], "-D", t], r["gh_user"], check=False)
