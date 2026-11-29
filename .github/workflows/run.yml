@@ -115,6 +115,10 @@ jobs:
           ssh-key: ${{ secrets[steps.src.outputs.secret] }}
           path: src
           persist-credentials: false
+          # jarvis-ci suites read the history (the secrets suites scan every commit, and
+          # .gitleaks.toml names findings by the commit that brought them); other recipes need
+          # only the tree.
+          fetch-depth: ${{ inputs.recipe == 'suite' && '0' || '1' }}
       - name: Pick the Node.js version
         id: node
         env:
