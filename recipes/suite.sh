@@ -44,8 +44,9 @@ if [ "$want" = browsers ] && [[ "$image" == jarvis-ci/playwright:* ]] && [ -f ci
   docker build -q -t "$image" -f ci/playwright.Dockerfile ci >"$OUT/image.log" 2>&1 \
     || { echo "could not build $image"; tail -30 "$OUT/image.log"; exit 1; }
   echo "running in $image"
-  docker run --rm --ipc=host --init -v "$PWD:/src" -v "$JARVIS_CI_CACHE:/cache" -w /src \
-    -e CI=true -e JARVIS_CI_CACHE=/cache -e TZ="${TZ:-UTC}" "$image" \
+  # $OUT is mounted too, so a suite can hand files back (for example re-recorded screenshots).
+  docker run --rm --ipc=host --init -v "$PWD:/src" -v "$JARVIS_CI_CACHE:/cache" -v "$OUT:/out" -w /src \
+    -e CI=true -e JARVIS_CI_CACHE=/cache -e OUT=/out -e TZ="${TZ:-UTC}" "$image" \
     bash -eo pipefail -c "$cmd" 2>&1 | tee "$OUT/output.txt"
 else
   if [ "$want" = browsers ]; then browsers; fi
