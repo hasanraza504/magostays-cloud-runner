@@ -38,8 +38,13 @@ on:
       correlation:
         description: the client's run id, used as the run name
         required: true
+      cache:
+        description: on (restore and save the caches) or off
+        required: false
+        default: "on"
 permissions:
-  contents: read
+  # write: shards upload their encrypted build cache to the `cache` release.
+  contents: write
 defaults:
   run:
     # silent-runs v2: every run step goes through the silent shell
@@ -138,15 +143,50 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.node.outputs.version }}
+      - name: Restore node_modules
+        id: nm
+        if: inputs.cache != 'off' && hashFiles('src/package-lock.json') != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            src/node_modules
+            src/apps/*/node_modules
+            src/packages/*/node_modules
+          key: nm-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json') }}
+      - name: Restore the build cache
+        id: bc
+        if: inputs.cache != 'off'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_AGE_KEY: ${{ secrets.CACHE_AGE_KEY }}
+          REPO: ${{ inputs.repo }}
+          RECIPE: ${{ inputs.recipe }}
+          ARGS: ${{ inputs.args }}
+        run: |
+          c="$RUNNER_TEMP/cache"; mkdir -p "$c"
+          name=$(python3 harness/lib/cache_name.py "$REPO" "$RECIPE" "$ARGS" "$RUNNER_OS-$RUNNER_ARCH" "$SHARD_INDEX" "$SHARD_TOTAL")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if [ -n "$CACHE_AGE_KEY" ] && gh release download cache -R "$GITHUB_REPOSITORY" -p "$name" -D "$RUNNER_TEMP/bc" 2>/dev/null; then
+            umask 077; printf '%s\n' "$CACHE_AGE_KEY" > "$RUNNER_TEMP/cache.key"
+            "$RUNNER_TEMP/silent-bin/age" -d -i "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc/$name" | tar -xzf - -C "$c"
+            rm -rf "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc"
+            echo "build cache restored: $(du -sh "$c" | cut -f1)"
+          else
+            echo "no build cache yet"
+          fi
+          echo "before=$(python3 harness/lib/cache_id.py "$c")" >> "$GITHUB_OUTPUT"
       - name: Run the recipe
         id: recipe
         env:
           RECIPE: ${{ inputs.recipe }}
           ARGS: ${{ inputs.args }}
+          NM_HIT: ${{ steps.nm.outputs.cache-hit }}
         run: |
           [[ "$RECIPE" =~ ^[a-z0-9-]+$ && -f "harness/recipes/$RECIPE.sh" ]] || { echo "::error::unknown recipe"; exit 1; }
-          export SRC="$GITHUB_WORKSPACE/src" OUT="$RUNNER_TEMP/out" CI=true
-          mkdir -p "$OUT"
+          export SRC="$GITHUB_WORKSPACE/src" OUT="$RUNNER_TEMP/out" CI=true HARNESS="$GITHUB_WORKSPACE/harness"
+          # Build caches (jest, tsbuildinfo, eslint, jarvis-ci suites) live here between runs.
+          export CACHE="$RUNNER_TEMP/cache" JARVIS_CI_CACHE="$RUNNER_TEMP/cache"
+          mkdir -p "$OUT" "$CACHE"
           start=$(date +%s)
           set +e
           (cd "$SRC" && bash -eo pipefail "$GITHUB_WORKSPACE/harness/recipes/$RECIPE.sh")
@@ -155,6 +195,30 @@ jobs:
           printf '{"shard":%s,"total":%s,"exit":%s,"seconds":%s,"os":"%s"}\n' \
             "$SHARD_INDEX" "$SHARD_TOTAL" "$code" "$(( $(date +%s) - start ))" "$RUNNER_OS" > "$OUT/meta.json"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Save the build cache
+        if: always() && steps.bc.outcome == 'success' && steps.recipe.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_RECIPIENT: ${{ vars.CACHE_RECIPIENT }}
+          NAME: ${{ steps.bc.outputs.name }}
+          BEFORE: ${{ steps.bc.outputs.before }}
+        run: |
+          c="$RUNNER_TEMP/cache"
+          now=$(python3 harness/lib/cache_id.py "$c")
+          if [ -z "$CACHE_RECIPIENT" ] || [ "$now" = "$BEFORE" ] || [ -z "$(ls -A "$c")" ]; then echo "build cache unchanged"; exit 0; fi
+          tar -C "$c" -cf - . | gzip -1 | "$RUNNER_TEMP/silent-bin/age" -r "$CACHE_RECIPIENT" -o "$RUNNER_TEMP/$NAME"
+          gh release upload cache "$RUNNER_TEMP/$NAME" -R "$GITHUB_REPOSITORY" --clobber
+          echo "build cache saved: $(du -h "$RUNNER_TEMP/$NAME" | cut -f1)"
+          rm -f "$RUNNER_TEMP/$NAME"
+      - name: Save node_modules
+        if: always() && steps.nm.outcome == 'success' && steps.nm.outputs.cache-hit != 'true' && hashFiles('src/node_modules/.package-lock.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            src/node_modules
+            src/apps/*/node_modules
+            src/packages/*/node_modules
+          key: ${{ steps.nm.outputs.cache-primary-key }}
       - name: Encrypt the result
         if: always()
         env:

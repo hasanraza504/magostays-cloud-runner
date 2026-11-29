@@ -32,6 +32,18 @@ there come back), `ARGS`, `SHARD_INDEX` and `SHARD_TOTAL` set.
 ## Inputs
 
 `repo`, `ref`, `recipe`, `args`, `shards` (a JSON list), `os` (`ubuntu-latest`, `macos-26`, …),
-`node` (a version, `auto` or `none`), `timeout` (minutes per shard), `correlation` (the run name).
-Variables: `RESULT_RECIPIENT`, `SILENT_LOG_RECIPIENT` (age public keys). Secrets:
-`SRC_KEY_<OWNER>_<REPO>` (read-only deploy keys, set by `cloud-run add-source`).
+`node` (a version, `auto` or `none`), `cache` (`on`/`off`), `timeout` (minutes per shard), `correlation` (the run name).
+Variables: `RESULT_RECIPIENT`, `SILENT_LOG_RECIPIENT`, `CACHE_RECIPIENT` (age public keys). Secrets:
+`SRC_KEY_<OWNER>_<REPO>` (read-only deploy keys, set by `cloud-run add-source`) and
+`CACHE_AGE_KEY` (decrypts the build caches).
+
+## Caches
+
+- `node_modules` is kept in the Actions cache, keyed by the lockfile. It holds public packages
+  only, and recipes skip `npm ci` on a hit.
+- Each shard's build cache (`$CACHE`, which is also `$JARVIS_CI_CACHE`: jest transforms,
+  tsbuildinfo, eslint) is age-encrypted to `CACHE_RECIPIENT`. It is uploaded as an asset of the
+  `cache` release, but only when it changed, and the next run restores it with the
+  `CACHE_AGE_KEY` secret.
+- The client mirrors these blobs on the owner's machine and syncs them both ways around every
+  run.

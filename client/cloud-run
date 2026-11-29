@@ -9,6 +9,13 @@ only. Nothing here needs a server secret on GitHub.
                 [--timeout MIN] [--out DIR] [--json] [--runner NAME] [-- ARGS...]
   cloud-run add-source REPO [--runner NAME] [--force]   deploy key + harness secret
   cloud-run logs RUN_ID [--runner NAME]                  decrypted step output
+  cloud-run cache list|pull|push|clear [--repo R] [--runner NAME]
+
+Caches: node_modules is kept in GitHub's Actions cache (public packages only). Each shard's
+build cache (jest, tsbuildinfo, eslint, $JARVIS_CI_CACHE) is age-encrypted to the runner's cache
+key and kept as an asset of the harness's `cache` release. `run` syncs it both ways with the
+mirror in ~/.cache/cloud-runner/<runner>/: it pushes blobs the release has lost before the run,
+and pulls the blobs the run updated afterwards.
   cloud-run runners                                      configured harnesses
 
 Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite. Config:
@@ -16,6 +23,7 @@ Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite. Confi
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -162,6 +170,98 @@ def summarize(out, shards):
     return s
 
 
+def cache_name(repo, recipe, args, platform, shard, total):
+    argh = hashlib.sha256(args.encode()).hexdigest()[:8]
+    return f"{repo.replace('/', '_')}--{recipe}--{argh}--{platform}--s{shard}of{total}.tgz.age"
+
+
+def platform_of(image):
+    if image.startswith("macos-13"):
+        return "macOS-X64"
+    if image.startswith("macos"):
+        return "macOS-ARM64"
+    if "arm" in image:
+        return "Linux-ARM64"
+    return "Linux-X64"
+
+
+def mirror_dir(r):
+    d = os.path.expanduser(f"~/.cache/cloud-runner/{r['name']}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def release_assets(r):
+    p = gh(["api", f"repos/{r['harness']}/releases/tags/cache", "--jq", "[.assets[] | {name, id, size, updated_at}]"],
+           r["gh_user"], check=False)
+    if p.returncode:
+        gh(["release", "create", "cache", "-R", r["harness"], "--prerelease", "--title", "Build cache",
+            "--notes", "Encrypted build caches written by the runner (age). Unreadable without the owner's key."],
+           r["gh_user"])
+        return {}
+    return {x["name"]: x for x in json.loads(p.stdout or "[]")}
+
+
+def cache_push(r, names, quiet=False):
+    """Upload mirror blobs that the release does not have."""
+    assets, mirror, pushed = release_assets(r), mirror_dir(r), 0
+    for n in names:
+        f = os.path.join(mirror, n)
+        if n not in assets and os.path.exists(f):
+            gh(["release", "upload", "cache", f, "-R", r["harness"], "--clobber"], r["gh_user"])
+            pushed += 1
+    if pushed and not quiet:
+        print(f"  cache: pushed {pushed} blob(s) from the inf mirror", file=sys.stderr)
+    return pushed
+
+
+def cache_pull(r, prefix="", since=None, quiet=False):
+    """Download release blobs that are newer than the mirror's copy."""
+    mirror, pulled, size = mirror_dir(r), 0, 0
+    for n, x in release_assets(r).items():
+        if not n.startswith(prefix):
+            continue
+        f = os.path.join(mirror, n)
+        stamp = f + ".updated"
+        if os.path.exists(f) and os.path.exists(stamp) and open(stamp).read() == x["updated_at"]:
+            continue
+        if since and x["updated_at"] < since:
+            continue
+        with tempfile.TemporaryDirectory() as t:
+            gh(["release", "download", "cache", "-R", r["harness"], "-p", n, "-D", t, "--clobber"], r["gh_user"])
+            shutil.move(os.path.join(t, n), f)
+        open(stamp, "w").write(x["updated_at"])
+        pulled += 1
+        size += x["size"]
+    if pulled and not quiet:
+        print(f"  cache: pulled {pulled} updated blob(s), {size // 1048576} MB, into {mirror}", file=sys.stderr)
+    return pulled
+
+
+def cmd_cache(a):
+    r = runner_config(a.runner)
+    prefix = a.repo.replace("/", "_") + "--" if a.repo else ""
+    if a.action == "list":
+        mirror = mirror_dir(r)
+        for n, x in sorted(release_assets(r).items()):
+            if n.startswith(prefix):
+                local = "mirrored" if os.path.exists(os.path.join(mirror, n)) else "not mirrored"
+                print(f"{x['size'] // 1048576:6d} MB  {x['updated_at']}  {n}  ({local})")
+    elif a.action == "pull":
+        print(f"pulled {cache_pull(r, prefix, quiet=True)} blob(s) into {mirror_dir(r)}")
+    elif a.action == "push":
+        names = [n for n in os.listdir(mirror_dir(r)) if n.endswith(".tgz.age") and n.startswith(prefix)]
+        print(f"pushed {cache_push(r, names, quiet=True)} blob(s)")
+    elif a.action == "clear":
+        for n, x in release_assets(r).items():
+            if n.startswith(prefix):
+                gh(["api", "-X", "DELETE", f"repos/{r['harness']}/releases/assets/{x['id']}"], r["gh_user"])
+        for n in os.listdir(mirror_dir(r)):
+            if n.startswith(prefix):
+                os.remove(os.path.join(mirror_dir(r), n))
+        print("cleared")
+
+
 def cmd_run(a):
     r = runner_config(a.runner)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -176,7 +276,12 @@ def cmd_run(a):
     started = time.time()
     print(f"cloud-run {rid}: {repo}@{ref[:40]} recipe={a.recipe} shards={a.shards} os={a.os}", file=sys.stderr)
     fields = {"repo": repo, "ref": ref, "recipe": a.recipe, "args": args, "shards": json.dumps(shards),
-              "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid}
+              "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid,
+              "cache": "off" if a.no_cache else "on"}
+    names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
+    if not a.no_cache:
+        cache_push(r, names)
+    dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         cmd = ["workflow", "run", "run.yml", "-R", r["harness"]]
         for k, v in fields.items():
@@ -219,6 +324,9 @@ def cmd_run(a):
                 if os.path.exists(os.path.join(tmp, "log")):
                     shutil.move(os.path.join(tmp, "log"), os.path.join(out, "logs", name + ".log"))
                 shutil.rmtree(tmp, ignore_errors=True)
+        if not a.no_cache:
+            prefix = names[0].split("--s")[0]
+            cache_pull(r, prefix, since=dispatched_at)
     finally:
         if cleanup:
             subprocess.run(["git", "push", "-q", cleanup[0], f":{cleanup[1]}"], capture_output=True)
@@ -294,6 +402,7 @@ def main():
     rp.add_argument("--timeout", type=int, default=60)
     rp.add_argument("--out")
     rp.add_argument("--json", action="store_true")
+    rp.add_argument("--no-cache", action="store_true", help="neither restore nor save caches")
     rp.add_argument("--runner")
     ap = sub.add_parser("add-source", help="let the harness read a private repository")
     ap.add_argument("repo")
@@ -303,6 +412,10 @@ def main():
     lp.add_argument("run_id")
     lp.add_argument("--runner")
     sub.add_parser("runners", help="list configured harnesses")
+    cp = sub.add_parser("cache", help="list, pull, push or clear the build caches")
+    cp.add_argument("action", choices=["list", "pull", "push", "clear"])
+    cp.add_argument("--repo")
+    cp.add_argument("--runner")
     argv = sys.argv[1:]
     extra = []
     if "--" in argv:
@@ -318,6 +431,8 @@ def main():
         cmd_add_source(a)
     elif a.cmd == "logs":
         cmd_logs(a)
+    elif a.cmd == "cache":
+        cmd_cache(a)
     else:
         cfg = json.load(open(CONFIG))
         for n, r in cfg["runners"].items():

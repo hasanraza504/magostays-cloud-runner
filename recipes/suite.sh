@@ -13,6 +13,5 @@ if not match:
 print(match[0]["cmd"])
 PY
 )
-export JARVIS_CI_CACHE="$RUNNER_TEMP/suite-cache"
-mkdir -p "$JARVIS_CI_CACHE"
+# JARVIS_CI_CACHE is the shard's build cache, kept between runs.
 bash -eo pipefail -c "$cmd" 2>&1 | tee "$OUT/output.txt"
