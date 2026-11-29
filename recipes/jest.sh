@@ -9,4 +9,4 @@ export TZ="${TZ:-UTC}"
 export NODE_OPTIONS="${NODE_OPTIONS:-} --max-old-space-size=${JEST_HEAP_MB:-5120}"
 workers="--maxWorkers=${JEST_WORKERS:-2}"
 case " $ARGS " in *" --runInBand "*|*" -i "*|*"--maxWorkers"*|*" -w "*) workers="";; esac
-bash -c "npx jest --ci --silent --json --outputFile /jest.json --shard / --cacheDirectory /jest $workers $ARGS"
+bash -c "npx jest --ci --silent --json --outputFile '$OUT/jest.json' --shard '$SHARD_INDEX/$SHARD_TOTAL' --cacheDirectory '$CACHE/jest' $workers $ARGS"
