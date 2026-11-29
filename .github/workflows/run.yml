@@ -154,6 +154,19 @@ jobs:
             src/packages/*/node_modules
             src/tools/*/node_modules
           key: nm2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json', 'src/tools/*/package-lock.json') }}
+      - name: Playwright version
+        id: pwv
+        if: inputs.cache != 'off' && hashFiles('src/package-lock.json') != ''
+        run: |
+          v=$(python3 -c 'import json; p = json.load(open("src/package-lock.json")).get("packages", {}); print(p.get("node_modules/playwright-core", {}).get("version", ""))' 2>/dev/null || true)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Restore the Playwright browsers
+        id: pw
+        if: steps.pwv.outputs.version != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ runner.os }}-${{ runner.arch }}-${{ steps.pwv.outputs.version }}
       - name: Restore the build cache
         id: bc
         if: inputs.cache != 'off'
@@ -221,6 +234,17 @@ jobs:
             src/packages/*/node_modules
             src/tools/*/node_modules
           key: ${{ steps.nm.outputs.cache-primary-key }}
+      - name: Playwright browsers installed
+        id: pwi
+        if: always() && steps.pw.outcome == 'success' && steps.pw.outputs.cache-hit != 'true'
+        run: |
+          if ls ~/.cache/ms-playwright/*/INSTALLATION_COMPLETE >/dev/null 2>&1; then echo "present=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Save the Playwright browsers
+        if: always() && steps.pwi.outputs.present == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.pw.outputs.cache-primary-key }}
       - name: Encrypt the result
         if: always()
         env:

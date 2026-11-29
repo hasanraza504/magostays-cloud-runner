@@ -3,15 +3,37 @@
 file=""
 for f in ci/suites.json tools/ci/monorepo-suites.json; do [ -f "$f" ] && file=$f && break; done
 [ -n "$file" ] || { echo "no suite file in the source"; exit 2; }
-cmd=$(python3 - "$file" "$ARGS" <<'PY'
-import json, sys
+# Prints the suite's command, then "browsers" when an npm script it runs calls Playwright.
+out=$(python3 - "$file" "$ARGS" <<'PY'
+import json, re, sys
 data = json.load(open(sys.argv[1]))
 suites = data["suites"] if isinstance(data, dict) else data
 match = [s for s in suites if s["name"] == sys.argv[2].strip()]
 if not match:
     sys.exit("no suite named %r; suites: %s" % (sys.argv[2], ", ".join(s["name"] for s in suites)))
-print(match[0]["cmd"])
+cmd = match[0]["cmd"]
+try:
+    scripts = json.load(open("package.json")).get("scripts", {})
+except (OSError, ValueError):
+    scripts = {}
+seen, todo, browsers = set(), re.findall(r"npm run(?: -s)? ([\w:.-]+)", cmd), "playwright" in cmd
+while todo:
+    name = todo.pop()
+    if name in seen or name not in scripts:
+        continue
+    seen.add(name)
+    browsers = browsers or "playwright" in scripts[name] or "lhci" in scripts[name]
+    todo += re.findall(r"npm run(?: -s)? ([\w:.-]+)", scripts[name])
+print(cmd)
+print("browsers" if browsers else "")
 PY
-)
+) || exit 2
+cmd=$(printf '%s\n' "$out" | sed -n 1p)
+want=$(printf '%s\n' "$out" | sed -n 2p)
+# Install once, through the node_modules cache (deps); the suite's own `npm ci` would delete what
+# the cache restored and download it again, so it is skipped. The lockfiles are the same either way.
+source "$HARNESS/lib/deps.sh"; deps
+cmd=$(printf '%s' "$cmd" | sed -E 's/npm ci( --prefix [^ &;]+)? *&& *//g')
+if [ "$want" = browsers ]; then browsers; fi
 # JARVIS_CI_CACHE is the shard's build cache, kept between runs.
 bash -eo pipefail -c "$cmd" 2>&1 | tee "$OUT/output.txt"
