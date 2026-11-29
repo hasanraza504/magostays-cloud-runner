@@ -26,14 +26,28 @@ while todo:
     todo += re.findall(r"npm run(?: -s)? ([\w:.-]+)", scripts[name])
 print(cmd)
 print("browsers" if browsers else "")
+print(match[0].get("image", ""))
 PY
 ) || exit 2
 cmd=$(printf '%s\n' "$out" | sed -n 1p)
 want=$(printf '%s\n' "$out" | sed -n 2p)
+image=$(printf '%s\n' "$out" | sed -n 3p)
 # Install once, through the node_modules cache (deps); the suite's own `npm ci` would delete what
 # the cache restored and download it again, so it is skipped. The lockfiles are the same either way.
 source "$HARNESS/lib/deps.sh"; deps
 cmd=$(printf '%s' "$cmd" | sed -E 's/npm ci( --prefix [^ &;]+)? *&& *//g')
-if [ "$want" = browsers ]; then browsers; fi
 # JARVIS_CI_CACHE is the shard's build cache, kept between runs.
-bash -eo pipefail -c "$cmd" 2>&1 | tee "$OUT/output.txt"
+if [ "$want" = browsers ] && [[ "$image" == jarvis-ci/playwright:* ]] && [ -f ci/playwright.Dockerfile ] && command -v docker >/dev/null; then
+  # jarvis-ci runs Playwright suites in its own image (ci/playwright.Dockerfile: Playwright's
+  # image with the app's Node). Screenshot baselines are recorded there, so the suite runs in the
+  # same image here, built from the source's Dockerfile; node_modules and the cache are mounted.
+  docker build -q -t "$image" -f ci/playwright.Dockerfile ci >"$OUT/image.log" 2>&1 \
+    || { echo "could not build $image"; tail -30 "$OUT/image.log"; exit 1; }
+  echo "running in $image"
+  docker run --rm --ipc=host --init -v "$PWD:/src" -v "$JARVIS_CI_CACHE:/cache" -w /src \
+    -e CI=true -e JARVIS_CI_CACHE=/cache -e TZ="${TZ:-UTC}" "$image" \
+    bash -eo pipefail -c "$cmd" 2>&1 | tee "$OUT/output.txt"
+else
+  if [ "$want" = browsers ]; then browsers; fi
+  bash -eo pipefail -c "$cmd" 2>&1 | tee "$OUT/output.txt"
+fi
