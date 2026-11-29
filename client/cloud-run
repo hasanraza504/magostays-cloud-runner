@@ -279,6 +279,9 @@ def cmd_run(a):
     if a.ref:
         repo, ref, cleanup = a.repo, a.ref, None
     else:
+        # REPO may be ".", a directory (a checkout of the source), or OWNER/REPO with --dir.
+        if a.repo != "." and os.path.isdir(a.repo) and not a.dir:
+            a.dir, a.repo = a.repo, "."
         d = os.path.abspath(a.dir or ".")
         repo = a.repo if a.repo != "." else repo_of(d)
         ref, cleanup, _ = snapshot(d, repo, rid)
