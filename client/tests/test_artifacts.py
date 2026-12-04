@@ -77,4 +77,26 @@ class PackagingTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as temp:
    p=Path(temp);out=p/"out";out.mkdir();(out/"meta.json").write_text('{"exit":0}')
    with self.assertRaises(ValueError):h.pack(out,p/"result.tgz",["../secret"])
+class StreamingTests(unittest.TestCase):
+ def archive(self):
+  import gzip
+  out=io.BytesIO()
+  with tarfile.open(fileobj=out,mode="w:gz") as t:
+   data=b'{"exit":0}';entry=tarfile.TarInfo("meta.json");entry.size=len(data);t.addfile(entry,io.BytesIO(data))
+  return out.getvalue()
+ def process(self,code):
+  p=mock.Mock();p.stdout=io.BytesIO(self.archive());p.stderr=io.BytesIO(b"");p.wait.return_value=code;p.poll.return_value=code;return p
+ def test_success_replaces_stale_output_in_reused_directory(self):
+  with tempfile.TemporaryDirectory() as temp:
+   dest=Path(temp)/"result";dest.mkdir();(dest/"stale.bin").write_bytes(b"old")
+   with mock.patch.object(cloud.subprocess,"Popen",return_value=self.process(0)):
+    cloud.unpack("encrypted","key",str(dest))
+   self.assertEqual({p.name for p in dest.iterdir()},{"meta.json"})
+ def test_failed_authentication_keeps_previous_results_untouched(self):
+  with tempfile.TemporaryDirectory() as temp:
+   dest=Path(temp)/"result";dest.mkdir();(dest/"stale.bin").write_bytes(b"old")
+   with mock.patch.object(cloud.subprocess,"Popen",return_value=self.process(1)):
+    with self.assertRaises(RuntimeError):cloud.unpack("encrypted","key",str(dest))
+   self.assertEqual({p.name for p in dest.iterdir()},{"stale.bin"})
+
 if __name__=="__main__":unittest.main()

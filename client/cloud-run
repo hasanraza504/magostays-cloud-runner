@@ -177,11 +177,13 @@ def unpack(path, key, dest):
     parent = os.path.dirname(os.path.abspath(dest))
     os.makedirs(parent, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".cloud-run-unpack-", dir=parent) as temp:
+        staging = os.path.join(temp, "payload")
+        os.mkdir(staging)
         process = subprocess.Popen(["age", "-d", "-i", key, path],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             with tarfile.open(fileobj=process.stdout, mode="r|gz") as archive:
-                archive.extractall(temp, filter="data")
+                archive.extractall(staging, filter="data")
             # Consume the final authenticated payload chunk even after the tar end marker.
             while process.stdout.read(65536):
                 pass
@@ -196,12 +198,15 @@ def unpack(path, key, dest):
         finally:
             process.stdout.close()
             process.stderr.close()
-        os.makedirs(dest, exist_ok=True)
-        for name in os.listdir(temp):
-            target = os.path.join(dest, name)
-            if os.path.isdir(target) and not os.path.islink(target):
-                shutil.rmtree(target)
-            os.replace(os.path.join(temp, name), target)
+        previous = os.path.join(temp, "previous")
+        if os.path.lexists(dest):
+            os.replace(dest, previous)
+        try:
+            os.replace(staging, dest)
+        except BaseException:
+            if os.path.lexists(previous):
+                os.replace(previous, dest)
+            raise
 
 
 def outputs_for_run(a):
