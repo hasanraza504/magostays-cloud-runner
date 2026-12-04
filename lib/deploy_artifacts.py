@@ -10,7 +10,7 @@ def agent_fingerprint(archive):
    wanted=member.name in ("package.json","package-lock.json") or any(member.name.startswith(prefix+"/") for prefix in ("services/onboarding-agent","packages/onboarding-contract"))
    if wanted and member.isfile() and not any(part in ("node_modules",".git","dist",".cache") for part in path.parts):
     members.append(member)
-  for member in sorted(members,key=lambda m:m.name):
+  for member in sorted(members,key=lambda m:PurePosixPath(m.name)):
    digest.update(member.name.encode()+b"\0");digest.update(tar.extractfile(member).read()+b"\0")
  return digest.hexdigest()
 def deploy_outputs(primary,agent=False,sandbox=False):

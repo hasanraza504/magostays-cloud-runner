@@ -15,6 +15,13 @@ class DeployArtifactTests(unittest.TestCase):
     for name,data in files.items():
      v=data.encode();info=tarfile.TarInfo(name);info.size=len(v);t.addfile(info,io.BytesIO(v))
    return m.agent_fingerprint(p)
+ def test_fingerprint_uses_deployed_path_component_order(self):
+  import hashlib
+  files={"services/onboarding-agent/src/config/a.ts":"first","services/onboarding-agent/src/config.ts":"second"}
+  h=hashlib.sha256()
+  for name in sorted(files,key=Path):
+   h.update(name.encode()+b"\0");h.update(files[name].encode()+b"\0")
+  self.assertEqual(self.fingerprint(files),h.hexdigest())
  def test_business_changes_do_not_rebuild_unchanged_agent(self):
   a={"services/onboarding-agent/src/main.ts":"agent","packages/onboarding-contract/a.ts":"contract","package-lock.json":"deps"}
   self.assertEqual(self.fingerprint(a),self.fingerprint({**a,"packages/services/src/business.ts":"changed","services/onboarding-agent/node_modules/a":"ignore"}))
