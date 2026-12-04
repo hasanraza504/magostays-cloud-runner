@@ -47,3 +47,16 @@ Variables: `RESULT_RECIPIENT`, `SILENT_LOG_RECIPIENT`, `CACHE_RECIPIENT` (age pu
   `CACHE_AGE_KEY` secret.
 - The client mirrors these blobs on the owner's machine and syncs them both ways around every
   run.
+
+## Selective results
+
+Checks (jest, vitest, tsc, suite) return their reports only. For a build, use repeated
+`--artifact backend-deps.tgz` options to return just the required OUT paths. Reports always
+come back. `--reports-only` also works with cmd/npm. Those two recipes retain their full-output
+default for compatibility when no selection is given. Output paths are selected on the runner
+before encryption, so omitted payloads are neither uploaded nor downloaded.
+
+Successful jobs fetch only their expected result shards. Private logs are fetched for failed
+shards, or explicitly with `--logs` / `cloud-run logs RUN_ID`. Automatic cache sync fetches only
+the exact shard names used by the current run. Failed downloads are checked and retried; disk
+space errors stop with a clear message, and partially authenticated results are never published.

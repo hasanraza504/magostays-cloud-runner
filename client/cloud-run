@@ -104,6 +104,42 @@ def git(d, *args, env=None):
     return p.stdout.strip()
 
 
+def git_push(d, repo, refspec, user, check=True):
+    """Push with a transient askpass helper; never put the OAuth secret in argv.
+
+    The secret lives in an anonymous, mode-0600 memory file held by this
+    process. The helper contains only its /proc path, not the credential.
+    Closing the fd or process exit destroys the secret without an on-disk copy.
+    """
+    secret = token(user)
+    if not secret:
+        die('git push: empty credential')
+    fd = os.memfd_create('cloud-run-git-credential', os.MFD_CLOEXEC)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (secret + '\n').encode())
+        with tempfile.TemporaryDirectory(prefix='cloud-run-askpass-') as temp:
+            helper = os.path.join(temp, 'askpass')
+            with open(helper, 'w', encoding='utf-8') as out:
+                out.write('#!/bin/sh\ncase "$1" in *Username*) printf "x-access-token\\n";; *) exec cat "$CLOUD_RUN_GIT_SECRET_PATH";; esac\n')
+            os.chmod(helper, 0o700)
+            env = dict(os.environ)
+            for name in list(env):
+                if name.startswith('GIT_TRACE') or name in ('GIT_CURL_VERBOSE', 'GH_TOKEN', 'GITHUB_TOKEN') or secret in env[name]:
+                    env.pop(name, None)
+            env.update(GIT_ASKPASS=helper, GIT_TERMINAL_PROMPT='0',
+                       CLOUD_RUN_GIT_SECRET_PATH=f'/proc/{os.getpid()}/fd/{fd}')
+            args = ['git', '-C', d, '-c', 'credential.helper=', 'push', '-q',
+                    f'https://x-access-token@github.com/{repo}.git', refspec]
+            result = subprocess.run(args, env=env, capture_output=True, text=True)
+            if result.returncode and check:
+                detail = (result.stderr or '').replace(secret, '[redacted]')
+                die(f'git push: {detail.strip()[:300]}')
+            return result.returncode == 0
+    finally:
+        os.close(fd)
+
+
 def repo_of(d):
     url = git(d, "remote", "get-url", "origin")
     m = re.search(r"github\.com[:/](.+?)(\.git)?$", url)
@@ -132,21 +168,88 @@ def snapshot(d, repo, rid):
         tree = git(d, "write-tree", env=env)
         commit = git(d, "commit-tree", tree, "-p", head, "-m", f"cloud-run snapshot {rid}", env=env)
     ref = f"refs/cloud-runner/{rid}"
-    url = f"https://x-access-token:{token(pusher)}@github.com/{repo}.git"
-    git(d, "push", "-q", url, f"{commit}:{ref}")
-    return ref, (url, ref), commit
+    git_push(d, repo, f"{commit}:{ref}", pusher)
+    return ref, (d, repo, ref, pusher), commit
 
 
 def unpack(path, key, dest):
-    os.makedirs(dest, exist_ok=True)
-    dec = subprocess.run(["age", "-d", "-i", key, path], capture_output=True)
-    if dec.returncode:
-        die(f"cannot decrypt {path}: {dec.stderr.decode()[:200]}")
-    tgz = os.path.join(dest, ".tgz")
-    open(tgz, "wb").write(dec.stdout)
-    with tarfile.open(tgz) as t:
-        t.extractall(dest, filter="data")
-    os.remove(tgz)
+    """Stream to private staging and publish only after complete age authentication."""
+    parent = os.path.dirname(os.path.abspath(dest))
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".cloud-run-unpack-", dir=parent) as temp:
+        process = subprocess.Popen(["age", "-d", "-i", key, path],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|gz") as archive:
+                archive.extractall(temp, filter="data")
+            # Consume the final authenticated payload chunk even after the tar end marker.
+            while process.stdout.read(65536):
+                pass
+            error = process.stderr.read()
+            if process.wait() != 0:
+                raise RuntimeError("Cloud-run artifact authentication failed; no partial result was used.")
+        except BaseException:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            raise
+        finally:
+            process.stdout.close()
+            process.stderr.close()
+        os.makedirs(dest, exist_ok=True)
+        for name in os.listdir(temp):
+            target = os.path.join(dest, name)
+            if os.path.isdir(target) and not os.path.islink(target):
+                shutil.rmtree(target)
+            os.replace(os.path.join(temp, name), target)
+
+
+def outputs_for_run(a):
+    if a.reports_only:
+        return []
+    if a.artifact:
+        return a.artifact
+    return [] if a.recipe in ("jest", "vitest", "tsc", "suite") else None
+
+
+def download_unpack(r, run_id, name, dest, filename):
+    """Fetch exactly one artifact; never decrypt an incomplete or failed download."""
+    for attempt in range(3):
+        with tempfile.TemporaryDirectory(prefix="cloud-run-download-") as temp:
+            result = gh(["run", "download", str(run_id), "-R", r["harness"],
+                         "-n", name, "-D", temp], r["gh_user"], check=False)
+            if result.returncode:
+                detail = (result.stderr or "").lower()
+                if "no space left" in detail or "disk full" in detail:
+                    raise RuntimeError("Not enough disk space to download the requested cloud-run artifact; free space and retry.")
+                if attempt == 2:
+                    raise RuntimeError(f"Could not download requested artifact {name}; no partial result was used.")
+            else:
+                path = os.path.join(temp, filename)
+                if not os.path.isfile(path):
+                    raise RuntimeError(f"Requested artifact {name} did not contain its encrypted result.")
+                unpack(path, r["key"], dest)
+                return
+        time.sleep(2 ** attempt)
+
+
+def collect_results(r, run_id, out, shards, with_logs=False, failed=False):
+    bad = []
+    for n in shards:
+        dest = os.path.join(out, f"shard-{n}")
+        download_unpack(r, run_id, f"result-{n}", dest, "result.tgz.age")
+        meta_path = os.path.join(dest, "meta.json")
+        meta = json.load(open(meta_path)) if os.path.isfile(meta_path) else {}
+        if meta.get("exit") != 0:
+            bad.append(n)
+    wanted_logs = shards if with_logs or (failed and not bad) else bad
+    for n in wanted_logs:
+        name = f"silent-log-run-{n - 1}"
+        temp = os.path.join(out, "logs", name)
+        download_unpack(r, run_id, name, temp, "silent-log.tgz.age")
+        if os.path.isfile(os.path.join(temp, "log")):
+            shutil.move(os.path.join(temp, "log"), os.path.join(out, "logs", name + ".log"))
+        shutil.rmtree(temp, ignore_errors=True)
 
 
 def summarize(out, shards):
@@ -226,11 +329,11 @@ def cache_push(r, names, quiet=False):
     return pushed
 
 
-def cache_pull(r, prefix="", since=None, quiet=False):
+def cache_pull(r, prefix="", since=None, quiet=False, names=None):
     """Download release blobs that are newer than the mirror's copy."""
     mirror, pulled, size = mirror_dir(r), 0, 0
     for n, x in release_assets(r).items():
-        if not n.startswith(prefix):
+        if not n.startswith(prefix) or (names is not None and n not in names):
             continue
         f = os.path.join(mirror, n)
         stamp = f + ".updated"
@@ -291,7 +394,8 @@ def cmd_run(a):
     print(f"cloud-run {rid}: {repo}@{ref[:40]} recipe={a.recipe} shards={a.shards} os={a.os}", file=sys.stderr)
     fields = {"repo": repo, "ref": ref, "recipe": a.recipe, "args": args, "shards": json.dumps(shards),
               "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid,
-              "cache": "off" if a.no_cache else "on"}
+              "cache": "off" if a.no_cache else "on",
+              "outputs": json.dumps(outputs_for_run(a)) if outputs_for_run(a) is not None else ""}
     names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
     if not a.no_cache:
         cache_push(r, names)
@@ -332,24 +436,18 @@ def cmd_run(a):
                 break
             time.sleep(30)
         out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))
-        with tempfile.TemporaryDirectory() as t:
-            gh(["run", "download", str(run_id), "-R", r["harness"], "-D", t], r["gh_user"], check=False)
-            for f in glob.glob(os.path.join(t, "result-*", "result.tgz.age")):
-                n = os.path.basename(os.path.dirname(f)).split("-", 1)[1]
-                unpack(f, r["key"], os.path.join(out, f"shard-{n}"))
-            for f in glob.glob(os.path.join(t, "silent-log-*", "silent-log.tgz.age")):
-                name = os.path.basename(os.path.dirname(f))
-                tmp = os.path.join(out, "logs", name)
-                unpack(f, r["key"], tmp)
-                if os.path.exists(os.path.join(tmp, "log")):
-                    shutil.move(os.path.join(tmp, "log"), os.path.join(out, "logs", name + ".log"))
-                shutil.rmtree(tmp, ignore_errors=True)
+        collect_results(r, run_id, out, shards, with_logs=a.logs, failed=v.get("conclusion") != "success")
         if not a.no_cache:
             prefix = names[0].split("--s")[0]
-            cache_pull(r, prefix, since=dispatched_at)
+            cache_pull(r, prefix, since=dispatched_at, names=set(names))
     finally:
         if cleanup:
-            subprocess.run(["git", "push", "-q", cleanup[0], f":{cleanup[1]}"], capture_output=True)
+            directory, source_repo, snapshot_ref, pusher = cleanup
+            try:
+                if not git_push(directory, source_repo, f":{snapshot_ref}", pusher, check=False):
+                    print("cloud-run: temporary ref cleanup failed", file=sys.stderr)
+            except Exception:
+                print("cloud-run: temporary ref cleanup failed", file=sys.stderr)
     s = summarize(out, shards)
     s.update(run_id=run_id, run=rid, repo=repo, ref=ref, recipe=a.recipe, out=out,
              seconds=int(time.time() - started), conclusion=v.get("conclusion"))
@@ -421,6 +519,10 @@ def main():
     rp.add_argument("--node", default="auto", help="Node.js version, auto (from the source) or none")
     rp.add_argument("--timeout", type=int, default=60)
     rp.add_argument("--out")
+    outputs = rp.add_mutually_exclusive_group()
+    outputs.add_argument("--artifact", action="append", default=[], help="return only this OUT path (repeatable), plus reports")
+    outputs.add_argument("--reports-only", action="store_true", help="return reports without build payloads")
+    rp.add_argument("--logs", action="store_true", help="also download private logs on success; failures fetch affected logs automatically")
     rp.add_argument("--json", action="store_true")
     rp.add_argument("--no-cache", action="store_true", help="neither restore nor save caches")
     rp.add_argument("--runner")

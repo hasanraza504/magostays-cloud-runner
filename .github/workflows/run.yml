@@ -19,6 +19,10 @@ on:
         description: arguments for the recipe
         required: false
         default: ""
+      outputs:
+        description: JSON output paths to return, empty list for reports only, blank for all outputs
+        required: false
+        default: ""
       shards:
         description: JSON list of shard numbers, for example [1,2,3]
         required: false
@@ -262,9 +266,10 @@ jobs:
         if: always()
         env:
           RESULT_RECIPIENT: ${{ vars.RESULT_RECIPIENT }}
+          RESULT_OUTPUTS: ${{ inputs.outputs }}
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          tar -C "$RUNNER_TEMP/out" -czf "$RUNNER_TEMP/result.tgz" .
+          python3 "$GITHUB_WORKSPACE/harness/lib/result_archive.py" "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz" "$RESULT_OUTPUTS"
           "$RUNNER_TEMP/silent-bin/age" -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/result.tgz.age" "$RUNNER_TEMP/result.tgz"
           rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz"
       - name: Upload the result
