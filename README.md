@@ -45,8 +45,8 @@ Variables: `RESULT_RECIPIENT`, `SILENT_LOG_RECIPIENT`, `CACHE_RECIPIENT` (age pu
   tsbuildinfo, eslint) is age-encrypted to `CACHE_RECIPIENT`. It is uploaded as an asset of the
   `cache` release, but only when it changed, and the next run restores it with the
   `CACHE_AGE_KEY` secret.
-- The client mirrors these blobs on the owner's machine and syncs them both ways around every
-  run.
+- GitHub hosts the build caches. Set `CLOUD_RUN_MIRROR_CACHE=1` to sync a local mirror around
+  a run. The `cloud-run cache pull` and `cloud-run cache push` commands also work explicitly.
 
 ## Selective results
 
@@ -57,6 +57,6 @@ default for compatibility when no selection is given. Output paths are selected 
 before encryption, so omitted payloads are neither uploaded nor downloaded.
 
 Successful jobs fetch only their expected result shards. Private logs are fetched for failed
-shards, or explicitly with `--logs` / `cloud-run logs RUN_ID`. Automatic cache sync fetches only
-the exact shard names used by the current run. Failed downloads are checked and retried; disk
+shards, or explicitly with `--logs` / `cloud-run logs RUN_ID`. When enabled, cache mirroring
+fetches only the exact shard names used by the current run. Failed downloads are checked and retried; disk
 space errors stop with a clear message, and partially authenticated results are never published.

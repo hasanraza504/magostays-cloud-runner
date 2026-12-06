@@ -13,9 +13,8 @@ only. Nothing here needs a server secret on GitHub.
 
 Caches: node_modules is kept in GitHub's Actions cache (public packages only). Each shard's
 build cache (jest, tsbuildinfo, eslint, $JARVIS_CI_CACHE) is age-encrypted to the runner's cache
-key and kept as an asset of the harness's `cache` release. `run` syncs it both ways with the
-mirror in ~/.cache/cloud-runner/<runner>/: it pushes blobs the release has lost before the run,
-and pulls the blobs the run updated afterwards.
+key and kept as an asset of the harness's `cache` release. Set CLOUD_RUN_MIRROR_CACHE=1 to
+sync those blobs with ~/.cache/cloud-runner/<runner>/ around a run.
   cloud-run runners                                      configured harnesses
 
 Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite. Config:
@@ -402,7 +401,8 @@ def cmd_run(a):
               "cache": "off" if a.no_cache else "on",
               "outputs": json.dumps(outputs_for_run(a)) if outputs_for_run(a) is not None else ""}
     names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
-    if not a.no_cache:
+    mirror_cache = not a.no_cache and os.environ.get("CLOUD_RUN_MIRROR_CACHE") == "1"
+    if mirror_cache:
         cache_push(r, names)
     dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
@@ -442,7 +442,7 @@ def cmd_run(a):
             time.sleep(30)
         out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))
         collect_results(r, run_id, out, shards, with_logs=a.logs, failed=v.get("conclusion") != "success")
-        if not a.no_cache:
+        if mirror_cache:
             prefix = names[0].split("--s")[0]
             cache_pull(r, prefix, since=dispatched_at, names=set(names))
     finally:
