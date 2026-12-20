@@ -7,20 +7,42 @@ ROOT=Path(__file__).resolve().parents[1]
 loader=SourceFileLoader("cloud_artifact_tests",str(ROOT/"cloud-run"))
 spec=importlib.util.spec_from_loader(loader.name,loader);cloud=importlib.util.module_from_spec(spec);loader.exec_module(cloud)
 class ArtifactTests(unittest.TestCase):
+ def test_parallel_transfer_uses_verified_result_and_falls_back_once(self):
+  cfg={"harness":"org/harness","gh_user":"ci","key":"test"}
+  def download(args,*unused,**kw):
+   Path(args[args.index("-D")+1],"result.tgz.age").write_bytes(b"fallback")
+   return SimpleNamespace(returncode=0)
+  def fetch(r,run,name,temp):
+   if verified: Path(temp,"result.tgz.age").write_bytes(b"verified")
+   return verified
+  for verified in (False,True):
+   with mock.patch.object(cloud,"fetch_bundle",side_effect=fetch), mock.patch.object(cloud,"gh",side_effect=download) as gh, mock.patch.object(cloud,"unpack",side_effect=lambda p,*_:self.assertEqual(Path(p).read_bytes(),b"verified" if verified else b"fallback")) as unpack:
+    cloud.download_unpack(cfg,1,"result-1","out","result.tgz.age",parallel=True)
+    self.assertEqual(gh.call_count,0 if verified else 1)
+    unpack.assert_called_once()
+
+ def test_log_download_does_not_use_large_result_path(self):
+  def download(args,*unused,**kw):
+   Path(args[args.index("-D")+1],"silent-log.tgz.age").write_bytes(b"log")
+   return SimpleNamespace(returncode=0)
+  with mock.patch.object(cloud,"gh",side_effect=download), mock.patch.object(cloud,"fetch_bundle") as fetch, mock.patch.object(cloud,"unpack"):
+   cloud.download_unpack({"harness":"team/runner","gh_user":"ci","key":"test"},1,"log-1","out","silent-log.tgz.age",parallel=True)
+   fetch.assert_not_called()
+
  def test_checks_request_reports_and_builds_can_select_payloads(self):
   self.assertEqual(cloud.outputs_for_run(SimpleNamespace(recipe="jest",artifact=[],reports_only=False)),[])
   self.assertEqual(cloud.outputs_for_run(SimpleNamespace(recipe="cmd",artifact=["backend-deps.tgz"],reports_only=False)),["backend-deps.tgz"])
   self.assertIsNone(cloud.outputs_for_run(SimpleNamespace(recipe="cmd",artifact=[],reports_only=False)))
  def test_success_downloads_only_expected_results(self):
   with tempfile.TemporaryDirectory() as out:
-   def result(r,run,name,dest,filename):
+   def result(r,run,name,dest,filename,parallel=False):
     Path(dest).mkdir(parents=True);Path(dest,"meta.json").write_text('{"exit":0}')
    with mock.patch.object(cloud,"download_unpack",side_effect=result) as download:
     cloud.collect_results({},1,out,[1,2])
    self.assertEqual([c.args[2] for c in download.call_args_list],["result-1","result-2"])
  def test_failure_downloads_only_failed_shard_log(self):
   with tempfile.TemporaryDirectory() as out:
-   def result(r,run,name,dest,filename):
+   def result(r,run,name,dest,filename,parallel=False):
     Path(dest).mkdir(parents=True)
     if name.startswith("result-"):Path(dest,"meta.json").write_text(json.dumps({"exit":1 if name=="result-2" else 0}))
     else:Path(dest,"log").write_text("synthetic failure")

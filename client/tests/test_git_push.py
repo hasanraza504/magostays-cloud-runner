@@ -111,13 +111,38 @@ class GitPushCredentialTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as worktree, \
              mock.patch.object(cloud, 'git', side_effect=fake_git), \
              mock.patch.object(cloud, 'gh', return_value=subprocess.CompletedProcess([], 0, '', '')), \
-             mock.patch.object(cloud, 'user_with', return_value='test-user'), \
+             mock.patch.object(cloud, 'user_with', side_effect=AssertionError('account fallback')), \
              mock.patch.object(cloud, 'git_push') as push:
-            ref, cleanup, commit = cloud.snapshot(worktree, 'Org/repo', 'test')
+            ref, cleanup, commit = cloud.snapshot(worktree, 'Org/repo', 'test', 'test-user')
         self.assertEqual(ref, 'refs/cloud-runner/test')
         self.assertEqual(commit, 'c' * 40)
         self.assertEqual(cleanup, (worktree, 'Org/repo', ref, 'test-user'))
         push.assert_called_once_with(worktree, 'Org/repo', f'{commit}:{ref}', 'test-user')
+
+    def test_orbit_snapshot_uses_configured_account_and_identity(self):
+        calls = []
+        def git(_dir, *args, **kwargs):
+            if args[0] == "commit-tree":
+                calls.append(kwargs["env"])
+            return "dirty"
+        with mock.patch.object(cloud, "git", side_effect=git), mock.patch.object(cloud, "git_push") as push:
+            _, cleanup, _ = cloud.snapshot(".", "Org/repo", "test", "orbit-sketch")
+        self.assertEqual(push.call_args.args[-1], "orbit-sketch")
+        self.assertEqual(cleanup[-1], "orbit-sketch")
+        for role in ("AUTHOR", "COMMITTER"):
+            self.assertEqual(calls[0][f"GIT_{role}_NAME"], "Orbit")
+            self.assertEqual(calls[0][f"GIT_{role}_EMAIL"], cloud.ORBIT_IDENTITY[1])
+
+    def test_clean_commit_uses_only_configured_reader(self):
+        with mock.patch.object(cloud, "git", side_effect=["a"*40, ""]), mock.patch.object(
+                cloud, "gh", return_value=subprocess.CompletedProcess([], 0)) as api:
+            self.assertEqual(cloud.snapshot(".", "Org/repo", "id", "reader"), ("a"*40, None, None))
+            self.assertEqual(api.call_args.args[1], "reader")
+
+    def test_deploy_poll_interval(self):
+        for override, expected in [("", 5), ("0", 5), ("6", 6), ("nan", 5), ("bad", 5)]:
+            with mock.patch.dict(os.environ, CLOUD_RUN_POLL_SECONDS=override):
+                self.assertEqual(cloud.poll_seconds(True), expected)
 
 if __name__ == '__main__':
     unittest.main()

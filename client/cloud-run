@@ -21,6 +21,7 @@ Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite. Confi
 ~/.config/cloud-runner/runners.json.
 """
 import argparse
+from pathlib import Path
 import glob
 import hashlib
 import json
@@ -35,7 +36,8 @@ import time
 import uuid
 
 CONFIG = os.path.expanduser("~/.config/cloud-runner/runners.json")
-IDENTITY = "Hasan Raza", "hasan@instafarms.in"
+ORBIT = "orbit-sketch"
+ORBIT_IDENTITY = "Orbit", "371393896+orbit-sketch@users.noreply.github.com"
 _tokens = {}
 
 
@@ -46,7 +48,7 @@ def die(msg, code=2):
 
 def runner_config(name):
     try:
-        cfg = json.load(open(CONFIG))
+        cfg = json.loads(Path(CONFIG).read_text())
     except FileNotFoundError:
         die(f"no {CONFIG}; run the harness's client/install.sh")
     name = name or cfg["default"]
@@ -195,28 +197,29 @@ def repo_of(d):
     return m.group(1)
 
 
-def snapshot(d, repo, rid):
+def snapshot(d, repo, rid, user):
     """The commit to run: HEAD when it is clean and on GitHub; otherwise a snapshot commit of the
     worktree pushed to refs/cloud-runner/<rid> (deleted afterwards)."""
     head = git(d, "rev-parse", "HEAD")
     dirty = git(d, "status", "--porcelain", "--untracked-files=normal")
-    pusher = user_with(repo, "push")
-    on_github = pusher and gh(["api", f"repos/{repo}/commits/{head}", "-q", ".sha"], pusher, check=False).returncode == 0
-    if not dirty and on_github:
+    # Dispatch, snapshot and cleanup must use the same configured account.
+    # A clean pinned head needs read access only. Git checks push access on write.
+    if not dirty and gh(["api", f"repos/{repo}/commits/{head}", "-q", ".sha"],
+                        user, check=False).returncode == 0:
         return head, None, None
-    if not pusher:
-        die(f"{d} has local changes or unpushed commits, and no gh login can push to {repo}")
     with tempfile.TemporaryDirectory() as t:
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(t, "index"),
-                   GIT_AUTHOR_NAME=IDENTITY[0], GIT_AUTHOR_EMAIL=IDENTITY[1],
-                   GIT_COMMITTER_NAME=IDENTITY[0], GIT_COMMITTER_EMAIL=IDENTITY[1])
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(t, "index"))
+        if user == ORBIT:
+            name, email = ORBIT_IDENTITY
+            env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
+                       GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
         git(d, "read-tree", "HEAD", env=env)
         git(d, "add", "-A", env=env)
         tree = git(d, "write-tree", env=env)
         commit = git(d, "commit-tree", tree, "-p", head, "-m", f"cloud-run snapshot {rid}", env=env)
     ref = f"refs/cloud-runner/{rid}"
-    git_push(d, repo, f"{commit}:{ref}", pusher)
-    return ref, (d, repo, ref, pusher), commit
+    git_push(d, repo, f"{commit}:{ref}", user)
+    return ref, (d, repo, ref, user), commit
 
 
 def unpack(path, key, dest):
@@ -264,10 +267,118 @@ def outputs_for_run(a):
     return [] if a.recipe in ("jest", "vitest", "tsc", "suite") else None
 
 
-def download_unpack(r, run_id, name, dest, filename):
+def fetch_ranges(url, size, archive, workers=12):
+    """Read disjoint ranges from one signed HTTPS URL. No GitHub authorization leaves the API."""
+    import concurrent.futures
+    import http.client
+    import threading
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.port not in (None, 443) or parsed.username
+            or not parsed.hostname.endswith((".blob.core.windows.net", ".githubusercontent.com"))):
+        raise ValueError("unsupported download host")
+    target = parsed.path + "?" + parsed.query
+    block = 8 * 1024 * 1024
+    stop = threading.Event()
+    deadline = time.monotonic() + 100
+    with open(archive, "xb") as output:
+        output.truncate(size)
+        def part(start):
+            end = min(start + block, size) - 1
+            for attempt in range(2):
+                if stop.is_set():
+                    return
+                conn = http.client.HTTPSConnection(parsed.hostname, timeout=12)
+                try:
+                    conn.request("GET", target, headers={"Range": f"bytes={start}-{end}"})
+                    response = conn.getresponse()
+                    if response.status != 206 or response.getheader("Content-Range") != f"bytes {start}-{end}/{size}":
+                        raise ValueError("unexpected range")
+                    cursor = start
+                    while cursor <= end:
+                        if stop.is_set():
+                            return
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError()
+                        buf = response.read(min(256 * 1024, end - cursor + 1))
+                        if not buf or os.pwrite(output.fileno(), buf, cursor) != len(buf):
+                            raise OSError("short transfer")
+                        cursor += len(buf)
+                    return
+                except (OSError, http.client.HTTPException):
+                    if attempt or time.monotonic() >= deadline:
+                        raise
+                finally:
+                    conn.close()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            tasks = [pool.submit(part, start) for start in range(0, size, block)]
+            try:
+                for task in concurrent.futures.as_completed(tasks):
+                    task.result()
+            finally:
+                stop.set()
+
+
+def fetch_bundle(r, run_id, name, temp):
+    """Fast path for large encrypted deployment results only. Never log the signed URL."""
+    import http.client
+    import zipfile
+    started = time.monotonic()
+    repo = r["harness"]
+    def api(path):
+        connection = http.client.HTTPSConnection("api.github.com", timeout=10)
+        try:
+            connection.request("GET", f"/repos/{repo}/actions/{path}", headers={
+                "Authorization": "Bearer " + token(r["gh_user"]), "User-Agent": "cloud-run"})
+            response = connection.getresponse()
+            if response.status == 302:
+                return response.getheader("Location")
+            if response.status == 200:
+                return json.loads(response.read())
+            raise RuntimeError("artifact unavailable")
+        finally:
+            connection.close()
+
+    try:
+        listing = api(f"runs/{int(run_id)}/artifacts?per_page=100")
+        matches = [item for item in listing["artifacts"] if item["name"] == name and not item["expired"]]
+        if len(matches) != 1 or listing["total_count"] != len(listing["artifacts"]):
+            return False
+        item = matches[0]
+        size = int(item["size_in_bytes"])
+        if not 32 * 1024**2 <= size <= 2 * 1024**3 or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["digest"]):
+            return False
+        if shutil.disk_usage(temp).free < 3 * size:
+            return False
+        with tempfile.TemporaryDirectory(dir=temp) as private:
+            archive = os.path.join(private, "artifact.zip")
+            fetch_ranges(api(f"artifacts/{int(item['id'])}/zip"), size, archive)
+            with open(archive, "rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if "sha256:" + actual != item["digest"]:
+                raise ValueError("artifact checksum mismatch")
+            with zipfile.ZipFile(archive) as bundle:
+                if bundle.namelist() != ["result.tgz.age"] or bundle.infolist()[0].file_size > size * 2:
+                    raise ValueError("unexpected artifact")
+                staged = os.path.join(private, "verified")
+                with bundle.open("result.tgz.age") as source, open(staged, "xb") as output:
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+            os.replace(staged, os.path.join(temp, "result.tgz.age"))
+        print(f"cloud-run: verified {size} bytes in {time.monotonic() - started:.1f}s (parallel)", file=sys.stderr)
+        return True
+    except Exception as error:
+        print(f"cloud-run: parallel download unavailable ({type(error).__name__}), using gh", file=sys.stderr)
+        return False
+
+
+def download_unpack(r, run_id, name, dest, filename, parallel=False):
     """Fetch exactly one artifact; never decrypt an incomplete or failed download."""
     for attempt in range(3):
         with tempfile.TemporaryDirectory(prefix="cloud-run-download-") as temp:
+            if parallel and not attempt and filename == "result.tgz.age" and fetch_bundle(r, run_id, name, temp):
+                unpack(os.path.join(temp, filename), r["key"], dest)
+                return
             result = gh(["run", "download", str(run_id), "-R", r["harness"],
                          "-n", name, "-D", temp], r["gh_user"], check=False)
             if result.returncode:
@@ -285,13 +396,13 @@ def download_unpack(r, run_id, name, dest, filename):
         time.sleep(2 ** attempt)
 
 
-def collect_results(r, run_id, out, shards, with_logs=False, failed=False):
+def collect_results(r, run_id, out, shards, with_logs=False, failed=False, parallel=False):
     bad = []
     for n in shards:
         dest = os.path.join(out, f"shard-{n}")
-        download_unpack(r, run_id, f"result-{n}", dest, "result.tgz.age")
+        download_unpack(r, run_id, f"result-{n}", dest, "result.tgz.age", parallel=parallel)
         meta_path = os.path.join(dest, "meta.json")
-        meta = json.load(open(meta_path)) if os.path.isfile(meta_path) else {}
+        meta = json.loads(Path(meta_path).read_text()) if os.path.isfile(meta_path) else {}
         if meta.get("exit") != 0:
             bad.append(n)
     wanted_logs = shards if with_logs or (failed and not bad) else bad
@@ -308,13 +419,13 @@ def summarize(out, shards):
     s = {"shards": [], "failed_tests": [], "tests": {"total": 0, "failed": 0}, "type_errors": None}
     for n in shards:
         d = os.path.join(out, f"shard-{n}")
-        meta = json.load(open(os.path.join(d, "meta.json"))) if os.path.exists(os.path.join(d, "meta.json")) else {"shard": n, "exit": None}
+        meta = json.loads(Path(d, "meta.json").read_text()) if os.path.exists(os.path.join(d, "meta.json")) else {"shard": n, "exit": None}
         s["shards"].append(meta)
         for name in ("jest.json", "vitest.json"):
             f = os.path.join(d, name)
             if not os.path.exists(f):
                 continue
-            rep = json.load(open(f))
+            rep = json.loads(Path(f).read_text())
             s["tests"]["total"] += rep.get("numTotalTests", 0)
             s["tests"]["failed"] += rep.get("numFailedTests", 0)
             for tr in rep.get("testResults", []):
@@ -389,14 +500,14 @@ def cache_pull(r, prefix="", since=None, quiet=False, names=None):
             continue
         f = os.path.join(mirror, n)
         stamp = f + ".updated"
-        if os.path.exists(f) and os.path.exists(stamp) and open(stamp).read() == x["updated_at"]:
+        if os.path.exists(f) and os.path.exists(stamp) and Path(stamp).read_text() == x["updated_at"]:
             continue
         if since and x["updated_at"] < since:
             continue
         with tempfile.TemporaryDirectory() as t:
             gh(["release", "download", "cache", "-R", r["harness"], "-p", n, "-D", t, "--clobber"], r["gh_user"])
             shutil.move(os.path.join(t, n), f)
-        open(stamp, "w").write(x["updated_at"])
+        Path(stamp).write_text(x["updated_at"])
         pulled += 1
         size += x["size"]
     if pulled and not quiet:
@@ -473,6 +584,17 @@ def env_bundle(r, files, var_files, checkout=None):
     return out
 
 
+def poll_seconds(pinned):
+    # The poller sends If-None-Match. Check pinned CI/deploy jobs promptly.
+    try:
+        seconds = float(os.environ.get("CLOUD_RUN_POLL_SECONDS", ""))
+        if 2 <= seconds <= 300:
+            return seconds
+    except ValueError:
+        pass
+    return 5 if pinned else 10
+
+
 def cmd_run(a):
     r = runner_config(a.runner)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -484,7 +606,7 @@ def cmd_run(a):
             a.dir, a.repo = a.repo, "."
         d = os.path.abspath(a.dir or ".")
         repo = a.repo if a.repo != "." else repo_of(d)
-        ref, cleanup, _ = snapshot(d, repo, rid)
+        ref, cleanup, _ = snapshot(d, repo, rid, r["gh_user"])
     env_files, env_vars = getattr(a, "env_file", None) or [], getattr(a, "env_vars", None) or []
     env = env_bundle(r, env_files, env_vars, None if a.ref else d)
     shards = list(range(1, a.shards + 1))
@@ -529,9 +651,11 @@ def cmd_run(a):
                 last = state
             if v["status"] == "completed":
                 break
-            time.sleep(30)
+            time.sleep(poll_seconds(a.ref))
         out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))
-        collect_results(r, run_id, out, shards, with_logs=a.logs, failed=v.get("conclusion") != "success")
+        collect_results(r, run_id, out, shards, with_logs=a.logs, failed=v.get("conclusion") != "success",
+                        parallel=(repo == "InstaFarms/monorepo" and a.ref and a.recipe == "cmd"
+                                  and bool({"backend-prebuilt.tgz", "backend-deps.tgz"}.intersection(a.artifact or []))))
         if mirror_cache:
             prefix = names[0].split("--s")[0]
             cache_pull(r, prefix, since=dispatched_at, names=set(names))
@@ -586,7 +710,7 @@ def cmd_add_source(a):
         key = os.path.join(t, "key")
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{r['harness']} read-only", "-f", key], check=True)
         gh(["repo", "deploy-key", "add", key + ".pub", "-R", a.repo, "-t", f"{r['harness']} (read-only)"], admin)
-        gh(["secret", "set", secret, "-R", r["harness"]], r["gh_user"], stdin=open(key).read())
+        gh(["secret", "set", secret, "-R", r["harness"]], r["gh_user"], stdin=Path(key).read_text())
     print(f"{a.repo}: read-only deploy key added (as {admin}); harness secret {secret} set")
 
 
@@ -656,7 +780,7 @@ def main():
     elif a.cmd == "cache":
         cmd_cache(a)
     else:
-        cfg = json.load(open(CONFIG))
+        cfg = json.loads(Path(CONFIG).read_text())
         for n, r in cfg["runners"].items():
             print(f"{n}{' (default)' if n == cfg['default'] else ''}: {r['harness']} as {r['gh_user']}, key {r['key']}")
 
