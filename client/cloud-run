@@ -66,16 +66,64 @@ def token(user):
     return _tokens[user]
 
 
+def poll_run(r, run_id, cached):
+    """Poll one run, never dispatch. Trust the limited request's own reset clock."""
+    import urllib.error
+    import urllib.request
+    url = f"https://api.github.com/repos/{r['harness']}/actions/runs/{run_id}"
+    headers = {"Authorization": "Bearer " + token(r["gh_user"]), "User-Agent": "cloud-run"}
+    if cached.get("etag"):
+        headers["If-None-Match"] = cached["etag"]
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
+                value = json.load(response)
+                cached.update(etag=response.headers.get("ETag"), value=value)
+                return value
+        except urllib.error.HTTPError as error:
+            limited = error.code == 403 and b"rate limit" in error.read(2048).lower()
+            error.close()
+            if error.code == 304 and "value" in cached:
+                return cached["value"]
+            if attempt == 4:
+                raise
+            retry = error.headers.get("Retry-After", "")
+            reset = error.headers.get("X-RateLimit-Reset", "")
+            if error.code in (403, 429) and retry.isdigit():
+                wait = max(1, int(retry))
+            elif error.code in (403, 429) and error.headers.get("X-RateLimit-Remaining") == "0" and reset.isdigit():
+                wait = max(5, int(reset) - int(time.time()) + 3)
+            elif error.code == 429 or limited:
+                wait = 60 * 2 ** attempt
+            elif 500 <= error.code < 600:
+                wait = 5 * 2 ** attempt
+            else:
+                raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if attempt == 4:
+                raise
+            wait = 5 * 2 ** attempt
+        print(f"  Retry status of existing run {run_id} in {wait}s", file=sys.stderr)
+        time.sleep(wait)
+
+
 def gh(args, user, check=True, stdin=None):
     env = dict(os.environ, GH_TOKEN=token(user))
-    for _ in range(4):
+    for attempt in range(10):
         p = subprocess.run(["gh", *args], env=env, capture_output=True, text=True, input=stdin)
-        if not (p.returncode and "rate limit" in (p.stderr + p.stdout).lower()):
+        if not (p.returncode and "rate limit" in (p.stderr + p.stdout).lower()) or attempt == 9:
             break
-        # Out of API calls for this hour: wait for the reset (asking costs no call), then retry.
-        q = subprocess.run(["gh", "api", "rate_limit", "--jq", ".resources.core.reset"], env=env, capture_output=True, text=True)
-        wait = max(5, min(3600, int(q.stdout.strip() or time.time() + 60) - int(time.time()) + 5))
-        print(f"  GitHub API rate limit for {user}: waiting {wait}s for the reset", file=sys.stderr)
+        # gh subcommands hide headers. Never use another bucket's reset if quota remains.
+        q = subprocess.run(["gh", "api", "rate_limit", "--jq", ".resources.core"],
+                           env=env, capture_output=True, text=True)
+        try:
+            quota = json.loads(q.stdout)
+            wait = int(quota["reset"]) - int(time.time()) + 5 if quota["remaining"] == 0 else 0
+        except (ValueError, KeyError, TypeError):
+            wait = 0
+        if wait <= 0:
+            wait = min(600, 60 * 2 ** attempt)
+        print(f"  GitHub API rate limit for {user}: retry in {wait}s", file=sys.stderr)
         time.sleep(wait)
     if check and p.returncode:
         die(f"gh {' '.join(args[:3])}: {p.stderr.strip()[:300]}")
@@ -380,6 +428,51 @@ def cmd_cache(a):
         print("cleared")
 
 
+ENV_LIMIT = 60000  # characters: GitHub caps a dispatch's inputs at 65535 in all
+
+
+def env_bundle(r, files, var_files, checkout=None):
+    """Env for one run: files copied into the checkout and dotenv files exported to the recipe,
+    packed and age-encrypted to the harness's env key. Only the harness can open it (secret
+    ENV_AGE_KEY); its values are masked in the public log. Returns ASCII armor, or ""."""
+    if not files and not var_files:
+        return ""
+    recipient = r.get("env_recipient")
+    if not recipient:
+        die("this runner has no env key yet: set env_recipient in ~/.config/cloud-runner/runners.json")
+    manifest = {"files": {}, "vars": []}
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "f"))
+        for i, spec in enumerate(files):
+            local, _, dest = spec.partition(":")
+            local = os.path.expanduser(local)
+            if not os.path.isfile(local):
+                die(f"--env-file {local}: no such file")
+            if not dest:
+                full = os.path.abspath(local)
+                inside = checkout and os.path.commonpath([full, checkout]) == checkout
+                dest = os.path.relpath(full, checkout) if inside else os.path.basename(local)
+            dest = os.path.normpath(dest)
+            if dest.startswith("..") or os.path.isabs(dest):
+                die(f"--env-file {spec}: the destination must be inside the checkout")
+            shutil.copyfile(local, os.path.join(tmp, "f", str(i)))
+            manifest["files"][dest] = str(i)
+        for i, local in enumerate(var_files):
+            local = os.path.expanduser(local)
+            if not os.path.isfile(local):
+                die(f"--env-vars {local}: no such file")
+            shutil.copyfile(local, os.path.join(tmp, "f", f"v{i}"))
+            manifest["vars"].append(f"v{i}")
+        with open(os.path.join(tmp, "manifest.json"), "w") as f:
+            json.dump(manifest, f)
+        tgz = os.path.join(tmp, "env.tgz")
+        subprocess.run(["tar", "-czf", tgz, "-C", tmp, "manifest.json", "f"], check=True)
+        out = subprocess.run(["age", "-a", "-r", recipient, tgz], capture_output=True, text=True, check=True).stdout
+    if len(out) > ENV_LIMIT:
+        die(f"env bundle is {len(out)} characters encrypted; the limit is {ENV_LIMIT}. Pass fewer or smaller files.")
+    return out
+
+
 def cmd_run(a):
     r = runner_config(a.runner)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -392,6 +485,8 @@ def cmd_run(a):
         d = os.path.abspath(a.dir or ".")
         repo = a.repo if a.repo != "." else repo_of(d)
         ref, cleanup, _ = snapshot(d, repo, rid)
+    env_files, env_vars = getattr(a, "env_file", None) or [], getattr(a, "env_vars", None) or []
+    env = env_bundle(r, env_files, env_vars, None if a.ref else d)
     shards = list(range(1, a.shards + 1))
     args = " ".join(a.args).strip()
     started = time.time()
@@ -400,6 +495,9 @@ def cmd_run(a):
               "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid,
               "cache": "off" if a.no_cache else "on",
               "outputs": json.dumps(outputs_for_run(a)) if outputs_for_run(a) is not None else ""}
+    if env:  # only when asked: older harness workflows do not know this input
+        fields["env"] = env
+        print(f"cloud-run {rid}: env {len(env_files)} file(s), {len(env_vars)} var file(s), encrypted", file=sys.stderr)
     names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
     mirror_cache = not a.no_cache and os.environ.get("CLOUD_RUN_MIRROR_CACHE") == "1"
     if mirror_cache:
@@ -421,21 +519,13 @@ def cmd_run(a):
         if not run_id:
             die("the dispatched run did not appear")
         print(f"cloud-run {rid}: run https://github.com/{r['harness']}/actions/runs/{run_id}", file=sys.stderr)
-        last, last_jobs, polls = None, [], 0
+        last = None
+        cached = {}
         while True:
-            # status alone while it runs (one API call); the jobs list costs a call per page.
-            fields_ = "status,conclusion" if last and last[0] == "in_progress" and polls % 4 else "status,conclusion,jobs"
-            polls += 1
-            v = json.loads(gh(["run", "view", str(run_id), "-R", r["harness"], "--json", fields_],
-                              r["gh_user"]).stdout)
-            if "jobs" not in v:
-                v["jobs"] = last_jobs
-            last_jobs = v["jobs"]
-            jobs = v.get("jobs", [])
-            done = sum(1 for j in jobs if j["status"] == "completed")
-            state = (v["status"], done, len(jobs))
+            v = poll_run(r, run_id, cached)
+            state = v["status"]
             if state != last:
-                print(f"  {int(time.time() - started)}s {v['status']}: {done}/{len(jobs) or a.shards} shards done", file=sys.stderr)
+                print(f"  {int(time.time() - started)}s {state}", file=sys.stderr)
                 last = state
             if v["status"] == "completed":
                 break
@@ -531,6 +621,11 @@ def main():
     rp.add_argument("--json", action="store_true")
     rp.add_argument("--no-cache", action="store_true", help="neither restore nor save caches")
     rp.add_argument("--runner")
+    rp.add_argument("--env-file", action="append", default=[], metavar="LOCAL[:DEST]",
+                    help="copy a local env or key file into the checkout at DEST (default: its path in the checkout, "
+                         "else its name); encrypted for the harness, values masked in the public log (repeatable)")
+    rp.add_argument("--env-vars", action="append", default=[], metavar="FILE",
+                    help="export a local dotenv file's variables to the recipe (repeatable)")
     ap = sub.add_parser("add-source", help="let the harness read a private repository")
     ap.add_argument("repo")
     ap.add_argument("--runner")

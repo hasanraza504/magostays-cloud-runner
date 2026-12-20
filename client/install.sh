@@ -17,7 +17,7 @@ python3 - "$dir/runners.json" "$name" "$harness" "$user" "$key" "$default" <<'PY
 import json, os, sys
 path, name, harness, user, key, default = sys.argv[1:]
 cfg = json.load(open(path)) if os.path.exists(path) else {"default": name, "runners": {}}
-cfg["runners"][name] = {"harness": harness, "gh_user": user, "key": key}
+cfg["runners"][name] = {**cfg["runners"].get(name, {}), "harness": harness, "gh_user": user, "key": key}
 if default == "--default" or len(cfg["runners"]) == 1:
     cfg["default"] = name
 json.dump(cfg, open(path, "w"), indent=1)

@@ -37,6 +37,7 @@ class CacheBehaviorTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(cloud, "runner_config", return_value={"harness": "public/runner", "gh_user": "user"}), \
              mock.patch.object(cloud, "gh", side_effect=fake_gh), \
+             mock.patch.object(cloud, "poll_run", return_value={"status": "completed", "conclusion": "success"}), \
              mock.patch.object(cloud, "cache_push") as push, \
              mock.patch.object(cloud, "cache_pull") as pull, \
              mock.patch.object(cloud, "collect_results"), \

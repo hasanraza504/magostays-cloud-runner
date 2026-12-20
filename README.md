@@ -4,7 +4,7 @@ Runs a recipe (type check, lint, a test suite split over shards, a build, any co
 source repository on GitHub's hosted runners. The public log shows each step's script and exit
 code only; step output and results are encrypted with age for the owner's machine and uploaded
 as short-lived artifacts. No server credentials are stored here: a private source is read with a
-repository-scoped read-only deploy key. Manual dispatch only; fork pull-request workflows need
+repository-scoped read-only deploy key, and env travels encrypted with each run (below). Manual dispatch only; fork pull-request workflows need
 approval.
 
 Use it through the client on the owner's machine:
@@ -35,7 +35,25 @@ there come back), `ARGS`, `SHARD_INDEX` and `SHARD_TOTAL` set.
 `node` (a version, `auto` or `none`), `cache` (`on`/`off`), `timeout` (minutes per shard), `correlation` (the run name).
 Variables: `RESULT_RECIPIENT`, `SILENT_LOG_RECIPIENT`, `CACHE_RECIPIENT` (age public keys). Secrets:
 `SRC_KEY_<OWNER>_<REPO>` (read-only deploy keys, set by `cloud-run add-source`) and
-`CACHE_AGE_KEY` (decrypts the build caches).
+`CACHE_AGE_KEY` (decrypts the build caches) and `ENV_AGE_KEY` (decrypts a run's env; its
+public half is the variable `ENV_RECIPIENT`).
+
+## Env and credentials
+
+A run can carry env files and credentials:
+
+    cloud-run run . jest --env-file apps/if-api/.env --env-vars ~/secrets/test.env
+    cloud-run run . cmd --env-file ~/keys/google-play-key.json:google-play-key.json -- '...'
+
+- `--env-file LOCAL[:DEST]` copies a file into the checkout at DEST. The default DEST is the
+  file's path in the checkout, or else its name.
+- `--env-vars FILE` exports a dotenv file's variables to the recipe.
+- **How it is protected:**
+  - The client packs the files and age-encrypts them to the `ENV_RECIPIENT` variable. They
+    travel with the dispatch as the `env` input, and nothing is stored here.
+  - The workflow decrypts them with the `ENV_AGE_KEY` secret. It masks every value in the public
+    log before anything runs, and removes the files before the result is packed.
+  - The ciphertext is visible in the run's inputs. It cannot be read without the secret.
 
 ## Caches
 

@@ -46,6 +46,10 @@ on:
         description: on (restore and save the caches) or off
         required: false
         default: "on"
+      env:
+        description: env for the run, age-encrypted to ENV_RECIPIENT by the client (ASCII armor), or empty
+        required: false
+        default: ""
 permissions:
   # write: shards upload their encrypted build cache to the `cache` release.
   contents: write
@@ -132,6 +136,22 @@ jobs:
           git -C src config --unset-all core.sshCommand || true
           git -C src config --unset-all http.https://github.com/.extraheader || true
           if [ -n "$key" ]; then rm -f "$key"; fi
+      - name: Unpack the env
+        # The client encrypts the env files for this harness; only the ENV_AGE_KEY secret opens them.
+        # Every value is masked before anything else runs, then the files go into the checkout and
+        # the variables into a file the recipe step sources. Nothing is printed.
+        if: inputs.env != ''
+        env:
+          ENV_BUNDLE: ${{ inputs.env }}
+          ENV_AGE_KEY: ${{ secrets.ENV_AGE_KEY }}
+        run: |
+          [ -n "$ENV_AGE_KEY" ] || { echo "::error::this harness has no ENV_AGE_KEY secret"; exit 1; }
+          e="$RUNNER_TEMP/env"; umask 077; mkdir -p "$e/b"
+          printf '%s\n' "$ENV_AGE_KEY" > "$e/key"
+          printf '%s\n' "$ENV_BUNDLE" | "$RUNNER_TEMP/silent-bin/age" -d -i "$e/key" | tar -xzf - -C "$e/b"
+          rm -f "$e/key"
+          python3 harness/lib/env_unpack.py "$e/b" src "$e/vars.sh"
+          rm -rf "$e/b"
       - name: Pick the Node.js version
         id: node
         env:
@@ -217,6 +237,7 @@ jobs:
           export SRC="$GITHUB_WORKSPACE/src" OUT="$RUNNER_TEMP/out" CI=true HARNESS="$GITHUB_WORKSPACE/harness"
           # Build caches (jest, tsbuildinfo, eslint, jarvis-ci suites) live here between runs.
           export CACHE="$RUNNER_TEMP/cache" JARVIS_CI_CACHE="$RUNNER_TEMP/cache"
+          if [ -f "$RUNNER_TEMP/env/vars.sh" ]; then set -a; . "$RUNNER_TEMP/env/vars.sh"; set +a; fi
           mkdir -p "$OUT" "$CACHE"
           start=$(date +%s)
           set +e
@@ -268,6 +289,7 @@ jobs:
           RESULT_RECIPIENT: ${{ vars.RESULT_RECIPIENT }}
           RESULT_OUTPUTS: ${{ inputs.outputs }}
         run: |
+          rm -rf "$RUNNER_TEMP/env"
           mkdir -p "$RUNNER_TEMP/out"
           python3 "$GITHUB_WORKSPACE/harness/lib/result_archive.py" "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz" "$RESULT_OUTPUTS"
           "$RUNNER_TEMP/silent-bin/age" -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/result.tgz.age" "$RUNNER_TEMP/result.tgz"
