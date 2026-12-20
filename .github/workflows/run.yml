@@ -259,6 +259,10 @@ jobs:
           now=$(python3 harness/lib/cache_id.py "$c")
           if [ -z "$CACHE_RECIPIENT" ] || [ "$now" = "$BEFORE" ] || [ -z "$(ls -A "$c")" ]; then echo "build cache unchanged"; exit 0; fi
           tar -C "$c" -cf - . | gzip -1 | "$RUNNER_TEMP/silent-bin/age" -r "$CACHE_RECIPIENT" -o "$RUNNER_TEMP/$NAME"
+          # A release holds at most 1000 assets. Near the limit, drop the least recently written caches.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/cache" \
+            --jq '[.assets[] | {id, updated_at}] | if length >= 950 then sort_by(.updated_at) | .[0:(length - 850)] | .[].id else empty end' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" >/dev/null 2>&1 || true; done
           gh release upload cache "$RUNNER_TEMP/$NAME" -R "$GITHUB_REPOSITORY" --clobber
           echo "build cache saved: $(du -h "$RUNNER_TEMP/$NAME" | cut -f1)"
           rm -f "$RUNNER_TEMP/$NAME"
