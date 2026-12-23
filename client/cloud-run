@@ -677,7 +677,7 @@ def live_open(r, rid, a, repo, shards):
             expires = now + a.timeout * 60 + 6 * 3600   # a job can wait hours for a runner
             live_write(os.path.join(d, "run.json"), json.dumps({
                 "rid": rid, "repo": repo, "recipe": a.recipe, "ports": ports, "started": now, "expires": expires,
-                "task": os.environ.get("ORBIT_TASK_ID")}), 0o600)
+                "task": os.environ.get("ORBIT_TASK_ID"), "pool": os.environ.get("CLOUD_RUN_POOL")}), 0o600)
             allow = ",".join(f'permitlisten="127.0.0.1:{p}"' for p in ports.values())
             until = time.strftime("%Y%m%d%H%MZ", time.gmtime(expires))
             path = live_keys_file(cfg)
