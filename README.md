@@ -55,6 +55,13 @@ A run can carry env files and credentials:
     log before anything runs, and removes the files before the result is packed.
   - The ciphertext is visible in the run's inputs. It cannot be read without the secret.
 
+## A shell into a running job
+
+When the client's `runners.json` has a `live` entry (`server`, `user`, `server_key`), each job starts an SSH server on its own
+localhost and opens a tunnel to that server (`lib/live_shell.py`). The keys are made for the one run and travel in the
+`live` input, encrypted like `env`. The tunnel key can only listen on the run's own ports on the server's localhost, and is
+removed when the run ends. The step cannot fail the job. `CLOUD_RUN_LIVE=0` leaves it out.
+
 ## Caches
 
 - `node_modules` is kept in the Actions cache, keyed by the lockfile. It holds public packages

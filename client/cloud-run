@@ -617,7 +617,8 @@ def live_forget(cfg, done=None):
         except (OSError, ValueError, KeyError):
             pass
     lines = open(path).read().splitlines() if os.path.exists(path) else []
-    live_write(path, "".join(x + "\n" for x in lines if x.split(" ")[-1] not in gone), 0o644)
+    live_write(path, "".join(x + "\n" for x in lines if x.split(" ")[-1] not in gone
+                             and os.path.isdir(os.path.join(LIVE_DIR, x.split(" ")[-1]))), 0o644)
     for rid in gone:
         shutil.rmtree(os.path.join(LIVE_DIR, rid), ignore_errors=True)
 
@@ -693,6 +694,7 @@ def live_open(r, rid, a, repo, shards):
     except Exception as e:
         print(f"cloud-run: no live shell for this run ({type(e).__name__}: {e})", file=sys.stderr)
         shutil.rmtree(d, ignore_errors=True)
+        live_close(r, rid)
         return ""
 
 
