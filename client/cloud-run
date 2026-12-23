@@ -595,6 +595,115 @@ def poll_seconds(pinned):
     return 5 if pinned else 10
 
 
+# ---------------------------------------------------------------- live shells (`live sh gh/...`)
+
+LIVE_DIR = "/var/lib/cloud-run-live"
+LIVE_PORTS = range(21000, 29000)
+
+
+def live_keys_file(cfg):
+    return os.path.expanduser(f"~{cfg['user']}/.ssh/authorized_keys")
+
+
+def live_forget(cfg, done=None):
+    """Drop the keys and folder of run DONE, and of every run whose keys have expired."""
+    path = live_keys_file(cfg)
+    gone = {done} if done else set()
+    for f in glob.glob(os.path.join(LIVE_DIR, "*", "run.json")):
+        try:
+            run = json.load(open(f))
+            if run["expires"] < time.time():
+                gone.add(run["rid"])
+        except (OSError, ValueError, KeyError):
+            pass
+    lines = open(path).read().splitlines() if os.path.exists(path) else []
+    live_write(path, "".join(x + "\n" for x in lines if x.split(" ")[-1] not in gone), 0o644)
+    for rid in gone:
+        shutil.rmtree(os.path.join(LIVE_DIR, rid), ignore_errors=True)
+
+
+def live_write(path, text, mode):
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def live_lock():
+    import fcntl
+    os.makedirs(LIVE_DIR, mode=0o700, exist_ok=True)
+    f = open(os.path.join(LIVE_DIR, "lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def live_open(r, rid, a, repo, shards):
+    """Keys and ports for a shell into every shard of this run, as the encrypted `live` input. Only where runners.json
+    has a "live" entry {server, user, server_key}; CLOUD_RUN_LIVE=0 leaves it out. A failure never stops the run."""
+    cfg = r.get("live")
+    if not cfg or not r.get("env_recipient") or os.environ.get("CLOUD_RUN_LIVE") == "0" or a.os.startswith("windows"):
+        return ""
+    import socket
+    d = os.path.join(LIVE_DIR, rid)
+    try:
+        with live_lock():
+            live_forget(cfg)
+            used = set()
+            for f in glob.glob(os.path.join(LIVE_DIR, "*", "run.json")):
+                used.update(json.load(open(f))["ports"].values())
+            ports = {}
+            for port in LIVE_PORTS:
+                if len(ports) == len(shards):
+                    break
+                if port in used:
+                    continue
+                with socket.socket() as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        s.bind(("127.0.0.1", port))
+                    except OSError:
+                        continue
+                ports[str(shards[len(ports)])] = port
+            if len(ports) < len(shards):
+                raise RuntimeError("no free port")
+            os.makedirs(d, mode=0o700)
+            for name in ("tunnel", "login", "host"):
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", rid, "-f", os.path.join(d, name)], check=True)
+            read = lambda name: open(os.path.join(d, name)).read()  # noqa: E731
+            live_write(os.path.join(d, "known_hosts"), "runner " + read("host.pub"), 0o600)
+            now = time.time()
+            expires = now + a.timeout * 60 + 6 * 3600   # a job can wait hours for a runner
+            live_write(os.path.join(d, "run.json"), json.dumps({
+                "rid": rid, "repo": repo, "recipe": a.recipe, "ports": ports, "started": now, "expires": expires,
+                "task": os.environ.get("ORBIT_TASK_ID")}), 0o600)
+            allow = ",".join(f'permitlisten="127.0.0.1:{p}"' for p in ports.values())
+            until = time.strftime("%Y%m%d%H%MZ", time.gmtime(expires))
+            path = live_keys_file(cfg)
+            have = open(path).read() if os.path.exists(path) else ""
+            key = " ".join(read("tunnel.pub").split()[:2])
+            live_write(path, f'{have}restrict,port-forwarding,permitopen="127.0.0.1:1",{allow},expiry-time="{until}" {key} {rid}\n',
+                       0o644)
+        bundle = json.dumps({"server": cfg["server"], "user": cfg["user"], "server_key": cfg["server_key"], "ports": ports,
+                             "tunnel_key": read("tunnel"), "host_key": read("host"), "login_pub": read("login.pub")})
+        out = subprocess.run(["age", "-a", "-r", r["env_recipient"]], input=bundle, capture_output=True, text=True, check=True).stdout
+        for name in ("tunnel", "tunnel.pub", "host"):   # only the runner needs these
+            os.unlink(os.path.join(d, name))
+        return out
+    except Exception as e:
+        print(f"cloud-run: no live shell for this run ({type(e).__name__}: {e})", file=sys.stderr)
+        shutil.rmtree(d, ignore_errors=True)
+        return ""
+
+
+def live_close(r, rid):
+    try:
+        with live_lock():
+            live_forget(r["live"], rid)
+    except Exception as e:
+        print(f"cloud-run: the live shell's keys stay until they expire ({type(e).__name__}: {e})", file=sys.stderr)
+
+
 def cmd_run(a):
     r = runner_config(a.runner)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -620,6 +729,10 @@ def cmd_run(a):
     if env:  # only when asked: older harness workflows do not know this input
         fields["env"] = env
         print(f"cloud-run {rid}: env {len(env_files)} file(s), {len(env_vars)} var file(s), encrypted", file=sys.stderr)
+    live = live_open(r, rid, a, repo, shards)
+    if live:
+        fields["live"] = live
+        print(f"cloud-run {rid}: enter it while it runs: live sh gh/{rid[-6:]}/1", file=sys.stderr)
     names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
     mirror_cache = not a.no_cache and os.environ.get("CLOUD_RUN_MIRROR_CACHE") == "1"
     if mirror_cache:
@@ -627,6 +740,8 @@ def cmd_run(a):
     dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
         cmd = ["workflow", "run", "run.yml", "-R", r["harness"]]
+        if os.environ.get("CLOUD_RUN_HARNESS_REF"):   # a branch of the harness, to test a change to it
+            cmd += ["--ref", os.environ["CLOUD_RUN_HARNESS_REF"]]
         for k, v in fields.items():
             cmd += ["-f", f"{k}={v}"]
         gh(cmd, r["gh_user"])
@@ -650,6 +765,8 @@ def cmd_run(a):
                 print(f"  {int(time.time() - started)}s {state}", file=sys.stderr)
                 last = state
             if v["status"] == "completed":
+                if live:
+                    live_close(r, rid)
                 break
             time.sleep(poll_seconds(a.ref))
         out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))

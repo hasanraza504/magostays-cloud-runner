@@ -50,6 +50,10 @@ on:
         description: env for the run, age-encrypted to ENV_RECIPIENT by the client (ASCII armor), or empty
         required: false
         default: ""
+      live:
+        description: keys for a shell into the running job, age-encrypted like env, or empty for none
+        required: false
+        default: ""
 permissions:
   # write: shards upload their encrypted build cache to the `cache` release.
   contents: write
@@ -152,6 +156,22 @@ jobs:
           rm -f "$e/key"
           python3 harness/lib/env_unpack.py "$e/b" src "$e/vars.sh"
           rm -rf "$e/b"
+      - name: Open the live shell
+        # The owner can enter the job while it runs (`live sh gh/...`), through a tunnel this job opens with
+        # keys made for this run. It never fails or holds up the job.
+        if: inputs.live != '' && runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          LIVE_BUNDLE: ${{ inputs.live }}
+          ENV_AGE_KEY: ${{ secrets.ENV_AGE_KEY }}
+        run: |
+          d="$RUNNER_TEMP/live"; umask 077; mkdir -p "$d"
+          printf '%s\n' "$ENV_AGE_KEY" > "$d/key"
+          printf '%s\n' "$LIVE_BUNDLE" | "$RUNNER_TEMP/silent-bin/age" -d -i "$d/key" > "$d/bundle.json" || { rm -rf "$d"; exit 1; }
+          rm -f "$d/key"
+          unset ENV_AGE_KEY LIVE_BUNDLE
+          python3 harness/lib/live_shell.py "$d" "$SHARD_INDEX"
       - name: Pick the Node.js version
         id: node
         env:
@@ -239,6 +259,7 @@ jobs:
           export CACHE="$RUNNER_TEMP/cache" JARVIS_CI_CACHE="$RUNNER_TEMP/cache"
           if [ -f "$RUNNER_TEMP/env/vars.sh" ]; then set -a; . "$RUNNER_TEMP/env/vars.sh"; set +a; fi
           mkdir -p "$OUT" "$CACHE"
+          if [ -d "$RUNNER_TEMP/live" ]; then (umask 077; export -p > "$RUNNER_TEMP/live/env"); fi
           start=$(date +%s)
           set +e
           (cd "$SRC" && bash -eo pipefail "$GITHUB_WORKSPACE/harness/recipes/$RECIPE.sh")
