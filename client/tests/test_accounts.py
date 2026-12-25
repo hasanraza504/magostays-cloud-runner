@@ -136,7 +136,7 @@ class AccountsTest(unittest.TestCase):
     def test_a_run_is_ended_on_the_account_that_has_it(self):
         with mock.patch.object(client, "gh", return_value=subprocess.CompletedProcess([], 0, "", "")) as gh, contextlib.redirect_stdout(io.StringIO()):
             client.cmd_cancel(mock.Mock(run_id=["https://github.com/two/runner/actions/runs/42"]))
-        gh.assert_called_once_with(["run", "cancel", "42", "-R", "two/runner"], "two")
+        gh.assert_called_once_with(["run", "cancel", "42", "-R", "two/runner"], "two", check=False)
 
     def test_a_snapshot_is_written_by_a_login_that_can(self):
         for push, expected in (("true", "one"), ("false", "other")):

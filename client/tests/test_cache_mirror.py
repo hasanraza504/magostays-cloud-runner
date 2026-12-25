@@ -32,7 +32,7 @@ class CacheBehaviorTests(unittest.TestCase):
                                args=[], recipe="vitest", os="ubuntu-latest", node="auto",
                                timeout=5, no_cache=False, out="/tmp/synthetic", logs=False,
                                json=False, artifact=[], reports_only=False)
-        summary = {"shards": [{"shard": 1, "exit": 0}], "tests": {"total": 0}, "type_errors": None}
+        summary = {"shards": [{"shard": 1, "exit": 0}], "failed_tests": [], "tests": {"total": 1, "failed": 0}, "type_errors": None}
         env = {"CLOUD_RUN_MIRROR_CACHE": "1"} if mirror else {}
         with mock.patch.dict(os.environ, env, clear=True), \
              mock.patch.object(cloud, "runner_config", return_value={"harness": "public/runner", "gh_user": "user"}), \
@@ -40,10 +40,10 @@ class CacheBehaviorTests(unittest.TestCase):
              mock.patch.object(cloud, "poll_run", return_value={"status": "completed", "conclusion": "success"}), \
              mock.patch.object(cloud, "cache_push") as push, \
              mock.patch.object(cloud, "cache_pull") as pull, \
-             mock.patch.object(cloud, "collect_results"), \
+             mock.patch.object(cloud, "collect_results", return_value={}), \
              mock.patch.object(cloud, "summarize", return_value=summary):
             with self.assertRaises(SystemExit) as exit_status:
-                with mock.patch.object(cloud, "remember_run"), mock.patch.object(cloud, "refresh_accounts"):
+                with mock.patch.object(cloud, "remember_run"), mock.patch.object(cloud, "drop_old_snapshots"), mock.patch.object(cloud, "refresh_accounts"):
                     cloud.cmd_run(args)
         self.assertEqual(exit_status.exception.code, 0)
         self.assertIn("cache=on", calls[0])

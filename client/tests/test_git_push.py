@@ -19,6 +19,18 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 cloud = importlib.util.module_from_spec(spec)
 loader.exec_module(cloud)
 
+_cache = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    mock.patch.object(cloud, 'SNAPSHOTS', _cache.name).start()
+
+
+def tearDownModule():
+    mock.patch.stopall()
+    _cache.cleanup()
+
+
 class GitPushCredentialTests(unittest.TestCase):
     def test_push_and_cleanup_do_not_put_credential_in_command_line(self):
         credential = 'SYNTHETIC_SECRET_DO_NOT_USE'
@@ -116,7 +128,7 @@ class GitPushCredentialTests(unittest.TestCase):
             ref, cleanup, commit = cloud.snapshot(worktree, 'Org/repo', 'test', 'test-user')
         self.assertEqual(ref, 'refs/cloud-runner/test')
         self.assertEqual(commit, 'c' * 40)
-        self.assertEqual(cleanup, (worktree, 'Org/repo', ref, 'test-user'))
+        self.assertEqual(cleanup, ('Org/repo', ref, 'test-user'))
         push.assert_called_once_with(worktree, 'Org/repo', f'{commit}:{ref}', 'test-user')
 
     def test_orbit_snapshot_uses_configured_account_and_identity(self):

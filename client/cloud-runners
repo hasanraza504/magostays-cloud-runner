@@ -534,10 +534,14 @@ def cmd_remove(cfg, a):
     user, repo = r["gh_user"], r["harness"]
     out_of_pool(cfg, name, "removed")
     title = f"{repo} (read-only)"
-    found, _ = sources(cfg)
+    found, unknown = sources(cfg)
+    if unknown:
+        print(f"no login here can see the source of {', '.join(sorted(unknown))}: delete the deploy key {title!r} there by hand", file=sys.stderr)
 
     def keys_of(source):
         admin = run.user_with(source, "admin")
+        if not admin:
+            print(f"no login here is an admin of {source}: delete the deploy key {title!r} there by hand", file=sys.stderr)
         ids = (api(f"repos/{source}/keys?per_page=100", admin, f".[]|select(.title=={json.dumps(title)})|.id") or "").split() if admin else []
         return [(source, admin, i) for i in ids]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:

@@ -83,6 +83,7 @@ jobs:
           bin="$RUNNER_TEMP/silent-bin"; mkdir -p "$bin" "$RUNNER_TEMP/silent"
           case "$RUNNER_OS-$RUNNER_ARCH" in
             Linux-X64) a=linux-amd64; sum=7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50;;
+            Linux-ARM64) a=linux-arm64; sum=57fd79a7ece5fe501f351b9dd51a82fbee1ea8db65a8839db17f5c080245e99f;;
             macOS-ARM64) a=darwin-arm64; sum=cf79875bd5970dc2dac60c87fa50cee1ff1f9a41b0eb273f65e174aff37c367a;;
             macOS-X64) a=darwin-amd64; sum=424e1d64438a730626540b2e01e98d132a64214442ca9465b3e82336d12e633e;;
             *) echo "::error::silent logs: no age build for $RUNNER_OS-$RUNNER_ARCH"; exit 1;;
@@ -239,9 +240,13 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
           if [ -n "$CACHE_AGE_KEY" ] && gh release download cache -R "$GITHUB_REPOSITORY" -p "$name" -D "$RUNNER_TEMP/bc" 2>/dev/null; then
             umask 077; printf '%s\n' "$CACHE_AGE_KEY" > "$RUNNER_TEMP/cache.key"
-            "$RUNNER_TEMP/silent-bin/age" -d -i "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc/$name" | tar -xzf - -C "$c"
+            # A damaged cache is only a slow run, and this run writes a good one.
+            if "$RUNNER_TEMP/silent-bin/age" -d -i "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc/$name" | tar -xzf - -C "$c"; then
+              echo "build cache restored: $(du -sh "$c" | cut -f1)"
+            else
+              echo "build cache unreadable, starting without it"; rm -rf "$c"; mkdir -p "$c"
+            fi
             rm -rf "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc"
-            echo "build cache restored: $(du -sh "$c" | cut -f1)"
           else
             echo "no build cache yet"
           fi
@@ -269,6 +274,8 @@ jobs:
             "$SHARD_INDEX" "$SHARD_TOTAL" "$code" "$(( $(date +%s) - start ))" "$RUNNER_OS" > "$OUT/meta.json"
           echo "code=$code" >> "$GITHUB_OUTPUT"
       - name: Save the build cache
+        # Two runs may write the same one; that does not make a passed run a failed one.
+        continue-on-error: true
         if: always() && steps.bc.outcome == 'success' && steps.recipe.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -323,9 +330,11 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/env"
           mkdir -p "$RUNNER_TEMP/out"
-          python3 "$GITHUB_WORKSPACE/harness/lib/result_archive.py" "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz" "$RESULT_OUTPUTS"
+          refused=""
+          python3 "$GITHUB_WORKSPACE/harness/lib/result_archive.py" "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz" "$RESULT_OUTPUTS" || refused=1
           "$RUNNER_TEMP/silent-bin/age" -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/result.tgz.age" "$RUNNER_TEMP/result.tgz"
           rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz"
+          [ -z "$refused" ]
       - name: Upload the result
         if: always()
         uses: actions/upload-artifact@v4

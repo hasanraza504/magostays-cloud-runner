@@ -12,27 +12,31 @@ import shlex
 import shutil
 import sys
 
-LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+# One variable, as dotenv reads it: a quoted value may span lines and be followed by a comment.
+ITEM = re.compile(r"""^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*
+                      (?:'([^']*)'|"((?:\\.|[^"\\])*)"|([^\r\n]*?))[ \t]*(?:(?<=[ \t])\#[^\r\n]*)?\r?$""", re.M | re.X | re.S)
 
 
-def unquote(v):
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-        return v[1:-1]
-    return re.sub(r"\s+#.*$", "", v)
+def variables(text):
+    """[(name, value)] of a dotenv file."""
+    out = []
+    for m in ITEM.finditer(text):
+        name, single, double, bare = m.groups()
+        if double is not None:
+            double = double.replace("\\n", "\n").replace("\\r", "\r")
+        out.append((name, next((v for v in (single, double, bare) if v is not None), "")))
+    return out
 
 
 def secrets_in(text):
     """Values worth masking: dotenv values, and any other long line (keys, JSON fields)."""
     out = set()
-    for raw in text.splitlines():
-        m = LINE.match(raw)
-        if m:
-            v = unquote(m.group(2))
-            if len(v) >= 4:
-                out.add(v)
-                out.update(x for x in v.split("\\n") if len(x) >= 8)  # escaped multi-line values
-        elif len(raw.strip()) >= 12:
+    for _, v in variables(text):
+        if len(v) >= 4:
+            out.add(v)
+            out.update(x for x in v.split("\\n") if len(x) >= 8)  # escaped multi-line values
+    for raw in ITEM.sub("", text).splitlines():
+        if len(raw.strip()) >= 12:
             out.add(raw.strip())
     for m in re.finditer(r'"([^"\\]{8,})"', text):  # JSON string values (service account keys)
         out.add(m.group(1))
@@ -43,7 +47,7 @@ def mask(values):
     for v in sorted(values, key=len, reverse=True):
         for part in v.splitlines():
             if part.strip():
-                print("::add-mask::" + part.strip(), flush=True)
+                print("::add-mask::" + part.strip().replace("%", "%25"), flush=True)   # the runner decodes %
 
 
 def main():
@@ -62,10 +66,7 @@ def main():
         os.chmod(target, 0o600)
     lines = []
     for name in manifest["vars"]:
-        for raw in texts[name].splitlines():
-            m = LINE.match(raw)
-            if m:
-                lines.append(f"{m.group(1)}={shlex.quote(unquote(m.group(2)))}")
+        lines += [f"{k}={shlex.quote(v)}" for k, v in variables(texts[name])]
     with open(vars_sh, "w") as f:
         f.write("\n".join(lines) + ("\n" if lines else ""))
     os.chmod(vars_sh, 0o600)

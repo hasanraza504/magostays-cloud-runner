@@ -26,5 +26,18 @@ def pack(output,archive,requested):
  chosen={p for p in chosen if not any(parent in chosen for parent in p.parents if parent!=output)}
  with tarfile.open(archive,"w:gz") as tar:
   for path in sorted(chosen):tar.add(path,arcname=str(path.relative_to(output)),recursive=True)
+def main(output,archive,requested=""):
+ """Pack; outputs that cannot be packed fail the shard, but its reports and the reason still come back."""
+ try:
+  pack(output,archive,json.loads(requested) if requested else None)
+  return 0
+ except (ValueError,OSError) as error:
+  meta=Path(output,"meta.json")
+  report=json.loads(meta.read_text()) if meta.is_file() else {}
+  if report:
+   meta.write_text(json.dumps({**report,"exit":report.get("exit") or 1,"error":str(error)})+"\n")
+  print("outputs not returned:",error)
+  pack(output,archive,[] if report else ["no-report-*"])
+  return 1
 if __name__=="__main__":
- pack(sys.argv[1],sys.argv[2],json.loads(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3] else None)
+ sys.exit(main(*sys.argv[1:4]))

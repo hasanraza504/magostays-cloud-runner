@@ -136,6 +136,7 @@ def accounts(cfg, take=None):
     TAKE(states) may choose one: (name, jobs), counted at once, so that clients that start together spread out."""
     import concurrent.futures
     import fcntl
+    import http.client
     os.makedirs(os.path.dirname(ROOM_FILE), exist_ok=True)
     with open(ROOM_FILE + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -148,10 +149,12 @@ def accounts(cfg, take=None):
         old = [n for n in names if not 0 <= time.time() - known.get(n, {}).get("at", 0) < ROOM_FRESH]
 
         def look(n):
-            try:
-                return account_now(cfg["runners"][n], known.setdefault(n, {}).setdefault("seen", {}))
-            except (OSError, ValueError, KeyError, SystemExit):   # urllib's errors are OSErrors
-                return None
+            for _ in range(2):
+                try:
+                    return account_now(cfg["runners"][n], known.setdefault(n, {}).setdefault("seen", {}))
+                except (OSError, ValueError, KeyError, SystemExit, http.client.HTTPException):   # urllib's errors are OSErrors
+                    pass
+            return None
         if old:
             with concurrent.futures.ThreadPoolExecutor(len(old)) as pool:
                 for n, state in zip(old, pool.map(look, old)):
@@ -414,6 +417,29 @@ def source_user(repo, user):
     return user if p.stdout.strip() == "true" else user_with(repo, "push") or user
 
 
+SNAPSHOTS = os.path.expanduser("~/.cache/cloud-runner/snapshots")   # one file for each ref that is still on GitHub
+
+
+def drop_snapshot(repo, ref, user):
+    """Delete a snapshot ref. Through the API: the checkout it came from may be gone by now."""
+    p = gh(["api", "-X", "DELETE", f"repos/{repo}/git/{ref}"], user, check=False)
+    if p.returncode and "does not exist" not in p.stderr + p.stdout and "Not Found" not in p.stderr + p.stdout:
+        print(f"cloud-run: {ref} is still on {repo} ({p.stderr.strip()[:120]}); a later run deletes it", file=sys.stderr)
+        return
+    Path(SNAPSHOTS, ref.split("/")[-1]).unlink(missing_ok=True)
+
+
+def drop_old_snapshots(days=2):
+    """The refs of clients on this machine that were stopped before they could delete them."""
+    for f in list(Path(SNAPSHOTS).glob("*-*-*"))[:20]:
+        try:
+            if time.time() - f.stat().st_mtime > days * 86400:
+                x = json.loads(f.read_text())
+                drop_snapshot(x["repo"], x["ref"], x["user"])
+        except (OSError, ValueError, KeyError, SystemExit):
+            pass
+
+
 def snapshot(d, repo, rid, user):
     """The commit to run: HEAD when it is clean and on GitHub; otherwise a snapshot commit of the
     worktree pushed to refs/cloud-runner/<rid> (deleted afterwards)."""
@@ -431,12 +457,19 @@ def snapshot(d, repo, rid, user):
             env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                        GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
         git(d, "read-tree", "HEAD", env=env)
-        git(d, "add", "-A", env=env)
+        # A file that another process deletes meanwhile makes git give up; the next look is a consistent one.
+        try:
+            git(d, "add", "-A", env=env)
+        except SystemExit:
+            time.sleep(1)
+            git(d, "add", "-A", env=env)
         tree = git(d, "write-tree", env=env)
         commit = git(d, "commit-tree", tree, "-p", head, "-m", f"cloud-run snapshot {rid}", env=env)
     ref = f"refs/cloud-runner/{rid}"
+    os.makedirs(SNAPSHOTS, exist_ok=True)
+    Path(SNAPSHOTS, rid).write_text(json.dumps({"repo": repo, "ref": ref, "user": user}))
     git_push(d, repo, f"{commit}:{ref}", user)
-    return ref, (d, repo, ref, user), commit
+    return ref, (repo, ref, user), commit
 
 
 def unpack(path, key, dest):
@@ -614,10 +647,17 @@ def download_unpack(r, run_id, name, dest, filename, parallel=False):
 
 
 def collect_results(r, run_id, out, shards, with_logs=False, failed=False, parallel=False):
-    bad = []
+    """Download what the shards left; {shard: why it has no result}. One lost shard does not take the others with it."""
+    bad, lost = [], {}
+    for n in shards:   # --out may hold an earlier run
+        shutil.rmtree(os.path.join(out, f"shard-{n}"), ignore_errors=True)
+        Path(out, "logs", f"silent-log-run-{n - 1}.log").unlink(missing_ok=True)
     for n in shards:
         dest = os.path.join(out, f"shard-{n}")
-        download_unpack(r, run_id, f"result-{n}", dest, "result.tgz.age", parallel=parallel)
+        try:
+            download_unpack(r, run_id, f"result-{n}", dest, "result.tgz.age", parallel=parallel)
+        except (RuntimeError, OSError, tarfile.TarError) as e:
+            lost[n] = str(e)
         meta_path = os.path.join(dest, "meta.json")
         meta = json.loads(Path(meta_path).read_text()) if os.path.isfile(meta_path) else {}
         if meta.get("exit") != 0:
@@ -626,10 +666,14 @@ def collect_results(r, run_id, out, shards, with_logs=False, failed=False, paral
     for n in wanted_logs:
         name = f"silent-log-run-{n - 1}"
         temp = os.path.join(out, "logs", name)
-        download_unpack(r, run_id, name, temp, "silent-log.tgz.age")
+        try:
+            download_unpack(r, run_id, name, temp, "silent-log.tgz.age")
+        except (RuntimeError, OSError, tarfile.TarError):   # a job that never started has none
+            continue
         if os.path.isfile(os.path.join(temp, "log")):
             shutil.move(os.path.join(temp, "log"), os.path.join(out, "logs", name + ".log"))
         shutil.rmtree(temp, ignore_errors=True)
+    return lost
 
 
 def summarize(out, shards):
@@ -757,6 +801,7 @@ def cmd_cache(a):
 
 
 ENV_LIMIT = 60000  # characters: GitHub caps a dispatch's inputs at 65535 in all
+INPUTS_LIMIT = 65000
 
 
 def env_bundle(r, files, var_files, checkout=None):
@@ -1089,6 +1134,8 @@ def refresh_accounts():
 
 
 def cmd_run(a):
+    if a.os.startswith("windows"):
+        die("the harness runs on Linux and macOS images only")
     refresh_accounts()
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     if a.ref:
@@ -1116,6 +1163,10 @@ def cmd_run(a):
         fields["env"] = env
         print(f"cloud-run {rid}: env {len(env_files)} file(s), {len(env_vars)} var file(s), encrypted", file=sys.stderr)
     live = live_open(r, rid, a, repo, shards)
+    if live and sum(len(x) for x in [live, *fields.values()]) > INPUTS_LIMIT:
+        print("cloud-run: no live shell for this run: its env leaves no room for the keys", file=sys.stderr)
+        live_close(r, rid)
+        live = ""
     if live:
         fields["live"] = live
         print(f"cloud-run {rid}: enter it while it runs: cloud-run ssh {rid[-6:]}/1", file=sys.stderr)
@@ -1124,6 +1175,7 @@ def cmd_run(a):
     if mirror_cache:
         cache_push(r, names)
     dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    going = False
     try:
         cmd = ["workflow", "run", "run.yml", "-R", r["harness"]]
         if os.environ.get("CLOUD_RUN_HARNESS_REF"):   # a branch of the harness, to test a change to it
@@ -1131,10 +1183,10 @@ def cmd_run(a):
         for k, v in fields.items():
             cmd += ["-f", f"{k}={v}"]
         gh(cmd, r["gh_user"])
-        dispatched, redispatched = time.monotonic(), False
+        dispatched, redispatched, going = time.monotonic(), False, True
         run_id = None
         for _ in range(60):
-            runs = json.loads(gh(["run", "list", "-R", r["harness"], "-w", "run.yml", "-L", "30",
+            runs = json.loads(gh(["run", "list", "-R", r["harness"], "-w", "run.yml", "-L", "100",
                                   "--json", "databaseId,displayTitle"], r["gh_user"]).stdout)
             run_id = next((x["databaseId"] for x in runs if x["displayTitle"] == rid), None)
             if run_id:
@@ -1147,7 +1199,7 @@ def cmd_run(a):
                 redispatched = True
             time.sleep(5)
         if not run_id:
-            die("the dispatched run did not appear")
+            die(f"the dispatched run did not appear within {int(time.monotonic() - dispatched)}s. GitHub may still start it: cloud-run show {rid[-6:]}")
         print(f"cloud-run {rid}: run https://github.com/{r['harness']}/actions/runs/{run_id}", file=sys.stderr)
         remember_run(rid=rid, run=run_id, harness=r["harness"], repo=repo, recipe=a.recipe, task=os.environ.get("ORBIT_TASK_ID"), at=int(started))
         last = None
@@ -1159,34 +1211,44 @@ def cmd_run(a):
                 print(f"  {int(time.time() - started)}s {state}", file=sys.stderr)
                 last = state
             if v["status"] == "completed":
+                going = False
                 if live:
                     live_close(r, rid)
+                if redispatched:   # the first dispatch may have started late and would do the same work again
+                    for x in (ask(r, "actions/runs?per_page=100") or {}).get("workflow_runs", []):
+                        if x["display_title"] == rid and x["id"] != run_id and x["status"] != "completed":
+                            gh(["run", "cancel", str(x["id"]), "-R", r["harness"]], r["gh_user"], check=False)
                 break
             time.sleep(poll_seconds(a.ref))
         out = os.path.abspath(a.out or os.path.join(tempfile.gettempdir(), f"cloud-run-{rid}"))
-        collect_results(r, run_id, out, shards, with_logs=a.logs, failed=v.get("conclusion") != "success",
+        lost = collect_results(r, run_id, out, shards, with_logs=a.logs, failed=v.get("conclusion") != "success",
                         parallel=(repo == "InstaFarms/monorepo" and a.ref and a.recipe == "cmd"
                                   and bool({"backend-prebuilt.tgz", "backend-deps.tgz"}.intersection(a.artifact or []))))
         if mirror_cache:
             prefix = names[0].split("--s")[0]
             cache_pull(r, prefix, since=dispatched_at, names=set(names))
     finally:
-        if cleanup:
-            directory, source_repo, snapshot_ref, pusher = cleanup
-            try:
-                if not git_push(directory, source_repo, f":{snapshot_ref}", pusher, check=False):
-                    print("cloud-run: temporary ref cleanup failed", file=sys.stderr)
-            except Exception:
-                print("cloud-run: temporary ref cleanup failed", file=sys.stderr)
+        # A run that goes on without this client still needs its snapshot; drop_old_snapshots deletes that later.
+        if cleanup and not going:
+            drop_snapshot(*cleanup)
+        drop_old_snapshots()
     s = summarize(out, shards)
     s.update(run_id=run_id, run=rid, repo=repo, ref=ref, recipe=a.recipe, out=out,
              seconds=int(time.time() - started), conclusion=v.get("conclusion"))
+    for x in s["shards"]:
+        if x.get("shard") in lost:
+            x["error"] = lost[x["shard"]]
     ok = all(x.get("exit") == 0 for x in s["shards"])
+    if ok and a.recipe == "vitest" and not s["tests"]["total"] and "--passWithNoTests" not in args:
+        ok, s["error"] = False, "no test ran: do the paths and filters match a test file?"
     if a.json:
         print(json.dumps(s, indent=1))
     else:
         for x in s["shards"]:
-            print(f"shard {x.get('shard')}: exit {x.get('exit')} in {x.get('seconds', '?')}s")
+            print(f"shard {x.get('shard')}: " + (f"exit {x['exit']} in {x.get('seconds', '?')}s" if x.get("exit") is not None else f"no result (the run: {v.get('conclusion')})")
+                  + (f" · {x['error']}" if x.get("error") else ""))
+        if s.get("error"):
+            print(s["error"])
         if s["tests"]["total"]:
             print(f"tests: {s['tests']['failed']} failed of {s['tests']['total']}")
             for t in s["failed_tests"][:50]:
@@ -1232,10 +1294,13 @@ def add_source(r, a):
 
 
 def cmd_cancel(a):
+    bad = 0
     for run in a.run_id:
         r, run_id = runner_of(run)
-        gh(["run", "cancel", run_id, "-R", r["harness"]], r["gh_user"])
-        print(f"cancelled {r['harness']} run {run_id}")
+        p = gh(["run", "cancel", run_id, "-R", r["harness"]], r["gh_user"], check=False)
+        print(f"cancelled {r['harness']} run {run_id}" if p.returncode == 0 else f"{r['harness']} run {run_id}: {p.stderr.strip()[:200]}")
+        bad += p.returncode != 0
+    return 1 if bad else 0
 
 
 def seconds_between(a, b=None):
@@ -1422,7 +1487,7 @@ def main():
     elif a.cmd == "logs":
         cmd_logs(a)
     elif a.cmd == "cancel":
-        cmd_cancel(a)
+        sys.exit(cmd_cancel(a))
     elif a.cmd in ("runs", "show", "wait"):
         sys.exit({"runs": cmd_runs, "show": cmd_show, "wait": cmd_wait}[a.cmd](a))
     elif a.cmd == "room":

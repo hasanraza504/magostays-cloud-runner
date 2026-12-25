@@ -57,6 +57,21 @@ class EnvBundleTest(unittest.TestCase):
         self.assertEqual(env, "postgres://u:hunter2secret@db:5432/app|rzp_test_abc123|")
         self.assertIn("env: 2 file(s), 4 variable(s)", out)
 
+    def test_variables_are_read_as_dotenv_reads_them(self):
+        f = os.path.join(self.tmp, "more.env")
+        with open(f, "w") as out:
+            out.write('A="x y" # note\nK="-----BEGIN KEY-----\nabcdefghijklmnop\n-----END KEY-----"\nE="one\\ntwo"\nC=plain#1 # note\nP=50%25offers\r\n'
+                      "S='it # s' # x\nJ={\"a\":\"b\"}\nEMPTY=\nN= # only a comment\nQ=\"open\nexport LAST=z\n")
+        _, vars_sh, log = self.roundtrip([], [f])
+        got = subprocess.run(["bash", "-c", f"set -a; . {vars_sh}; exec {sys.executable} -c 'import os,json; print(json.dumps(dict(os.environ)))'"],
+                             capture_output=True, text=True, check=True).stdout
+        got = json.loads(got)
+        self.assertEqual({k: got.get(k) for k in "AKECPSJNQ"} | {"EMPTY": got.get("EMPTY"), "LAST": got.get("LAST")}, {
+            "A": "x y", "K": "-----BEGIN KEY-----\nabcdefghijklmnop\n-----END KEY-----", "E": "one\ntwo", "C": "plain#1", "P": "50%25offers",
+            "S": "it # s", "J": '{"a":"b"}', "N": "", "Q": '"open', "EMPTY": "", "LAST": "z"})
+        self.assertIn("::add-mask::50%2525offers", log)
+        self.assertIn("::add-mask::abcdefghijklmnop", log)
+
     def test_destination_must_stay_inside_the_checkout(self):
         with self.assertRaises(SystemExit):
             client.env_bundle({"env_recipient": self.recipient}, [self.dotenv + ":../escape"], [], self.checkout)

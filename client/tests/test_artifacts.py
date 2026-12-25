@@ -49,6 +49,19 @@ class ArtifactTests(unittest.TestCase):
    with mock.patch.object(cloud,"download_unpack",side_effect=result) as download:
     cloud.collect_results({},1,out,[1,2])
    self.assertEqual([c.args[2] for c in download.call_args_list],["result-1","result-2","silent-log-run-1"])
+ def test_one_lost_shard_keeps_the_others_and_nothing_of_an_earlier_run(self):
+  with tempfile.TemporaryDirectory() as out:
+   for n in (1,2):
+    Path(out,f"shard-{n}").mkdir();Path(out,f"shard-{n}","meta.json").write_text(json.dumps({"shard":n,"exit":0}))
+   Path(out,"logs").mkdir();Path(out,"logs","silent-log-run-0.log").write_text("old")
+   def result(r,run,name,dest,filename,parallel=False):
+    if name=="result-2":raise RuntimeError("Could not download")
+    if name.startswith("silent"):raise RuntimeError("none")
+    Path(dest).mkdir(parents=True);Path(dest,"meta.json").write_text('{"shard":1,"exit":0}')
+   with mock.patch.object(cloud,"download_unpack",side_effect=result):lost=cloud.collect_results({},1,out,[1,2],failed=True)
+   self.assertEqual(lost,{2:"Could not download"})
+   self.assertEqual([x["exit"] for x in cloud.summarize(out,[1,2])["shards"]],[0,None])
+   self.assertEqual(list(Path(out,"logs").glob("*.log")),[])
  def test_cache_sync_uses_exact_requested_shards(self):
   with tempfile.TemporaryDirectory() as temp:
    wanted="Org_repo--jest--hash--Linux-X64--s1of1.tgz.age"
