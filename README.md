@@ -15,6 +15,19 @@ Use it through the client on the owner's machine:
     cloud-run add-source OWNER/REPO          # once per private repository
     cloud-run logs RUN_ID
 
+## More than one account
+
+GitHub limits the jobs one account runs at once, so the same harness can live on several accounts. `runners.json` names
+them, and `"pool": ["first", "second"]` shares the work: a run without `--runner` goes to the account with the most free
+jobs whose harness has the source's key. An account that does not answer gets nothing, and `default` runs what is left.
+
+- `"jobs"` is an account's limit (20) and `"keep"` what stays free on it for other work (0).
+- `cloud-run room` shows the free jobs. `cloud-run cancel` and `cloud-run logs` find the account of a run by themselves.
+- `cloud-run add-source OWNER/REPO` gives every harness of the pool a deploy key of its own.
+- `client/publish.sh` pushes this repository to all of them; they must stay the same.
+- Snapshots of local changes are pushed with the login of the `default` runner, or another one that may write to the source.
+- Each harness has its own caches, so the first run of a repository on a new account is a slow one.
+
 ## Recipes
 
 Each recipe is `recipes/<name>.sh`, run in the source checkout with `SRC`, `OUT` (files written
