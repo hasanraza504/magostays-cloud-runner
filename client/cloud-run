@@ -104,8 +104,10 @@ def account_now(r, seen):
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         secrets = pool.submit(ask, f"repos/{r['harness']}/actions/secrets?per_page=100", lambda v: [x["name"] for x in v["secrets"]])
         repos = ask(f"users/{r['gh_user']}/repos?per_page=100", lambda v: [x["full_name"] for x in v])
-        runs = [f"{n}/actions/runs/{i}" for n, got in zip(repos, pool.map(lambda n: ask(
-            f"repos/{n}/actions/runs?per_page=50", lambda v: [x["id"] for x in v["workflow_runs"] if x["status"] != "completed"]), repos)) for i in got]
+        # Asked for by status: behind a long queue, the runs that are at work are not among the newest.
+        lists = [f"{n}/actions/runs?status={status}&per_page=100" for n in repos for status in ("in_progress", "queued")]
+        runs = sorted({f"{x.split('/actions/')[0]}/actions/runs/{i}" for x, got in zip(lists, pool.map(lambda x: ask(
+            f"repos/{x}", lambda v: [run["id"] for run in v["workflow_runs"]]), lists)) for i in got})
         jobs = [x for got in pool.map(lambda n: ask(
             f"repos/{n}/jobs?per_page=100", lambda v: [x["status"] for x in v["jobs"] if x["status"] != "completed"]), runs) for x in got]
         state = {"jobs": len(jobs), "running": jobs.count("in_progress"), "sources": [x for x in secrets.result() if x.startswith("SRC_KEY_")]}

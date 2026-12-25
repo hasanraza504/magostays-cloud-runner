@@ -102,8 +102,11 @@ class AccountsTest(unittest.TestCase):
         import urllib.error
         answers = {"users/one/repos?per_page=100": [{"full_name": "one/runner"}, {"full_name": "one/app"}],
                    "repos/one/runner/actions/secrets?per_page=100": {"secrets": [{"name": WEB}, {"name": "OTHER"}]},
-                   "repos/one/runner/actions/runs?per_page=50": {"workflow_runs": [{"id": 7, "status": "queued"}, {"id": 6, "status": "completed"}]},
-                   "repos/one/app/actions/runs?per_page=50": {"workflow_runs": []},
+                   "repos/one/runner/actions/runs?status=in_progress&per_page=100": {"workflow_runs": [{"id": 7}]},
+                   "repos/one/runner/actions/runs?status=queued&per_page=100": {"workflow_runs": [{"id": 7}, {"id": 8}]},
+                   "repos/one/app/actions/runs?status=in_progress&per_page=100": {"workflow_runs": []},
+                   "repos/one/app/actions/runs?status=queued&per_page=100": {"workflow_runs": []},
+                   "repos/one/runner/actions/runs/8/jobs?per_page=100": {"jobs": [{"status": "queued"}]},
                    "repos/one/runner/actions/runs/7/jobs?per_page=100": {"jobs": [{"status": "queued"}, {"status": "in_progress"}, {"status": "completed"}]}}
         full = []
 
@@ -119,7 +122,7 @@ class AccountsTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", urlopen), mock.patch.object(client, "token", return_value="t"):
             for _ in range(3):
                 seen = json.loads(json.dumps(seen))
-                self.assertEqual(REAL_ACCOUNT_NOW(r, seen), {"jobs": 2, "running": 1, "sources": [WEB]})
+                self.assertEqual(REAL_ACCOUNT_NOW(r, seen), {"jobs": 3, "running": 1, "sources": [WEB]})
         self.assertEqual(sorted(full), sorted(answers))
 
     def test_room(self):
