@@ -11,6 +11,9 @@ only. Nothing here needs a server secret on GitHub.
   cloud-run logs RUN_ID [--runner NAME]                  decrypted step output
   cloud-run cancel RUN_ID|URL                            end a run
   cloud-run room [--json]                                free jobs of each pooled account
+  cloud-run ps [--json]                                  jobs that can be entered now
+  cloud-run ssh ID[/SHARD] [-- COMMAND ...]              a shell, or one command, in the checkout of a running job
+  cloud-run ssh-config                                   the ~/.ssh/config lines that make `ssh gh-ID-SHARD` work here
   cloud-run cache list|pull|push|clear [--repo R] [--runner NAME]
 
 Caches: node_modules is kept in GitHub's Actions cache (public packages only). Each shard's
@@ -33,6 +36,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -747,6 +751,7 @@ def poll_seconds(pinned):
 
 LIVE_DIR = "/var/lib/cloud-run-live"
 LIVE_PORTS = range(21000, 29000)
+LIVE_PEOPLE = os.path.expanduser("~/.config/cloud-runner/ssh_keys")
 
 
 def live_keys_file(cfg):
@@ -787,12 +792,23 @@ def live_lock():
     return f
 
 
-def live_open(r, rid, a, repo, shards):
-    """Keys and ports for a shell into every shard of this run, as the encrypted `live` input. Only where runners.json
-    has a "live" entry {server, user, server_key}; CLOUD_RUN_LIVE=0 leaves it out. A failure never stops the run."""
-    cfg = r.get("live")
-    if not cfg or not r.get("env_recipient") or os.environ.get("CLOUD_RUN_LIVE") == "0" or a.os.startswith("windows"):
-        return ""
+def live_people():
+    """Public keys of the people and servers that may enter every job: ~/.config/cloud-runner/ssh_keys, kept by
+    `cloud-runners keys`. Options are not taken over: a line is TYPE KEY NAME."""
+    out = []
+    try:
+        with open(LIVE_PEOPLE) as f:
+            for line in f:
+                part = line.split()
+                if len(part) >= 2 and re.fullmatch(r"(ssh|ecdsa|sk)-[a-z0-9@.-]+", part[0]) and re.fullmatch(r"[A-Za-z0-9+/=]+", part[1]):
+                    out.append(" ".join(part[:3]))
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def live_grant(cfg, rid, repo, recipe, shards, timeout, task=None, pool=None):
+    """Make the keys and ports of run RID on this server, and return what its jobs need to open their tunnel."""
     import socket
     d = os.path.join(LIVE_DIR, rid)
     try:
@@ -822,10 +838,10 @@ def live_open(r, rid, a, repo, shards):
             read = lambda name: open(os.path.join(d, name)).read()  # noqa: E731
             live_write(os.path.join(d, "known_hosts"), "runner " + read("host.pub"), 0o600)
             now = time.time()
-            expires = now + a.timeout * 60 + 6 * 3600   # a job can wait hours for a runner
+            expires = now + timeout * 60 + 6 * 3600   # a job can wait hours for a runner
             live_write(os.path.join(d, "run.json"), json.dumps({
-                "rid": rid, "repo": repo, "recipe": a.recipe, "ports": ports, "started": now, "expires": expires,
-                "task": os.environ.get("ORBIT_TASK_ID"), "pool": os.environ.get("CLOUD_RUN_POOL")}), 0o600)
+                "rid": rid, "repo": repo, "recipe": recipe, "ports": ports, "started": now, "expires": expires,
+                "task": task, "pool": pool}), 0o600)
             allow = ",".join(f'permitlisten="127.0.0.1:{p}"' for p in ports.values())
             until = time.strftime("%Y%m%d%H%MZ", time.gmtime(expires))
             path = live_keys_file(cfg)
@@ -833,28 +849,179 @@ def live_open(r, rid, a, repo, shards):
             key = " ".join(read("tunnel.pub").split()[:2])
             live_write(path, f'{have}restrict,port-forwarding,permitopen="127.0.0.1:1",{allow},expiry-time="{until}" {key} {rid}\n',
                        0o644)
-        bundle = json.dumps({"server": cfg["server"], "user": cfg["user"], "server_key": cfg["server_key"], "ports": ports,
-                             "tunnel_key": read("tunnel"), "host_key": read("host"), "login_pub": read("login.pub")})
-        out = subprocess.run(["age", "-a", "-r", r["env_recipient"]], input=bundle, capture_output=True, text=True, check=True).stdout
+        bundle = {"server": cfg["server"], "user": cfg["user"], "server_key": cfg["server_key"], "ports": ports,
+                  "tunnel_key": read("tunnel"), "host_key": read("host"),
+                  "login_pub": "".join(x + "\n" for x in [read("login.pub").strip(), *live_people()])}
         for name in ("tunnel", "tunnel.pub", "host"):   # only the runner needs these
             os.unlink(os.path.join(d, name))
-        return out
-    except Exception as e:
-        print(f"cloud-run: no live shell for this run ({type(e).__name__}: {e})", file=sys.stderr)
+        return bundle
+    except BaseException:
         shutil.rmtree(d, ignore_errors=True)
-        live_close(r, rid)
+        raise
+
+
+def live_relay(cfg, args, **kw):
+    """Run `cloud-run ARGS` on the server that holds the tunnels."""
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", cfg["via"], shlex.join(["cloud-run", *args])],
+                          capture_output=True, text=True, check=True, timeout=40, **kw)
+
+
+def live_open(r, rid, a, repo, shards):
+    """Keys and ports for a shell into every shard of this run, as the encrypted `live` input. Only where runners.json
+    has a "live" entry: {server, user, server_key} on the server that holds the tunnels, {via: SSH_HOST} elsewhere.
+    CLOUD_RUN_LIVE=0 leaves it out. A failure never stops the run."""
+    cfg = r.get("live")
+    if not cfg or not r.get("env_recipient") or os.environ.get("CLOUD_RUN_LIVE") == "0" or a.os.startswith("windows"):
+        return ""
+    ask = {"rid": rid, "repo": repo, "recipe": a.recipe, "shards": shards, "timeout": a.timeout,
+           "task": os.environ.get("ORBIT_TASK_ID"), "pool": os.environ.get("CLOUD_RUN_POOL")}
+    try:
+        bundle = json.loads(live_relay(cfg, ["live-grant"], input=json.dumps(ask)).stdout) if cfg.get("via") else live_grant(cfg, **ask)
+        return subprocess.run(["age", "-a", "-r", r["env_recipient"]], input=json.dumps(bundle), capture_output=True, text=True, check=True).stdout
+    except Exception as e:
+        print(f"cloud-run: no live shell for this run ({type(e).__name__}: {str(e)[:200]})", file=sys.stderr)
+        if not cfg.get("via"):   # a server that did not answer is not asked again; its keys expire
+            live_close(r, rid)
         return ""
 
 
 def live_close(r, rid):
     try:
+        if r["live"].get("via"):
+            live_relay(r["live"], ["live-close", rid])
+            return
         with live_lock():
             live_forget(r["live"], rid)
     except Exception as e:
-        print(f"cloud-run: the live shell's keys stay until they expire ({type(e).__name__}: {e})", file=sys.stderr)
+        print(f"cloud-run: the live shell's keys stay until they expire ({type(e).__name__})", file=sys.stderr)
+
+
+# The other machines' way in. They reach these over ssh to the server that holds the tunnels.
+
+RID = r"\d{8}-\d{6}-[0-9a-f]{6}"
+
+
+def live_cfg():
+    """The default runner's "live" entry, or an error."""
+    return runner_config(None).get("live") or die('this machine has no "live" entry in runners.json: no shells into jobs')
+
+
+def live_jobs():
+    """The jobs whose tunnel is open now."""
+    import socket
+    out = []
+    for f in sorted(glob.glob(os.path.join(LIVE_DIR, "*", "run.json"))):
+        try:
+            with open(f) as h:
+                run = json.load(h)
+        except (OSError, ValueError):   # it ended meanwhile
+            continue
+        for shard, port in sorted(run["ports"].items(), key=lambda x: int(x[0])):
+            with socket.socket() as s:
+                s.settimeout(0.5)
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    out.append({"host": f"gh-{run['rid'][-6:]}-{shard}", "repo": run["repo"], "recipe": run["recipe"],
+                                "task": run.get("task"), "minutes": int((time.time() - run["started"]) / 60), "port": port, "rid": run["rid"]})
+    return out
+
+
+def live_job(host):
+    if not re.fullmatch(r"gh-[0-9a-f]{6}-\d{1,2}", host):
+        die("a job is called gh-ID-SHARD; `cloud-run ps` shows them")
+    return next((j for j in live_jobs() if j["host"] == host), None) or die(f"{host} is not running or has no open tunnel; see `cloud-run ps`")
+
+
+def cmd_live_grant():
+    ask = json.loads(sys.stdin.read(20000))
+    cfg = live_cfg()
+    shards = ask.get("shards")
+    if cfg.get("via") or not re.fullmatch(RID, str(ask.get("rid"))) or not isinstance(shards, list) or not 1 <= len(shards) <= 64 \
+            or not all(type(x) is int and 1 <= x <= 64 for x in shards) or not re.fullmatch(r"[\w.-]+/[\w.-]+", str(ask.get("repo"))) \
+            or not re.fullmatch(r"[\w-]{1,40}", str(ask.get("recipe"))) or type(ask.get("timeout")) is not int or not 1 <= ask["timeout"] <= 360:
+        die("live-grant: not a valid request")
+    print(json.dumps(live_grant(cfg, ask["rid"], ask["repo"], ask["recipe"], shards, ask["timeout"], ask.get("task"), ask.get("pool"))))
+
+
+def cmd_live_close(rid):
+    if not re.fullmatch(RID, rid):
+        die("live-close: not a run id")
+    live_close({"live": live_cfg()}, rid)
+
+
+def cmd_live_connect(host):
+    """ProxyCommand: this end of the job's tunnel on stdin and stdout."""
+    port = live_job(host)["port"]
+    os.execvp("nc", ["nc", "-N", "127.0.0.1", str(port)])
+
+
+def cmd_live_hostkey(host):
+    """KnownHostsCommand: the key made for this one run, so a job is never trusted blindly."""
+    if not re.fullmatch(r"gh-[0-9a-f]{6}-\d{1,2}", host):   # ssh asks for the key's address too
+        return
+    with open(os.path.join(LIVE_DIR, live_job(host)["rid"], "known_hosts")) as f:
+        print(host + " " + " ".join(f.read().split()[1:3]))
+
+
+def cmd_ps(a):
+    cfg = live_cfg()
+    if cfg.get("via"):
+        r = live_relay(cfg, ["ps", *(["--json"] if a.json else [])])
+        print(r.stdout, end="")
+        return
+    jobs = live_jobs()
+    if a.json:
+        print(json.dumps([{k: j[k] for k in ("host", "repo", "recipe", "task", "minutes")} for j in jobs]))
+        return
+    for j in jobs:
+        print(f"{j['host']:<14} {j['minutes']:>3} min  {j['repo']} {j['recipe']}" + (f" (task #{j['task']})" if j["task"] else ""))
+    print(f"{len(jobs)} running; `cloud-run ssh ID` or `ssh gh-ID-SHARD` enters one")
+
+
+def ssh_config(cfg):
+    way = f"/usr/bin/ssh -o BatchMode=yes {cfg['via']} " if cfg.get("via") else ""
+    program, key = "/usr/local/bin/cloud-run", cfg.get("key", "~/.ssh/id_ed25519")
+    return f"""# GitHub runner jobs (cloud-run ssh-config)
+Host gh-*
+    User runner
+    IdentityFile {key}
+    IdentitiesOnly yes
+    ProxyCommand {way}{program} live-connect %n
+    KnownHostsCommand {way}{program} live-hostkey %H
+    UserKnownHostsFile /dev/null
+    StrictHostKeyChecking yes
+    ForwardAgent no
+"""
+
+
+def cmd_ssh_config(a):
+    cfg = {"via": a.via} if a.via else live_cfg()
+    print(ssh_config({**cfg, **({"key": a.key} if a.key else {})}), end="")
+
+
+def cmd_ssh(a):
+    m = re.fullmatch(r"(?:gh[-/])?([0-9a-f]{6})(?:[-/](\d{1,2}))?", a.job) or die("name a job as ID or ID/SHARD; `cloud-run ps` shows them")
+    conf = os.path.join(os.path.dirname(CONFIG), "ssh_config")   # its own file, so ~/.ssh/config need not know the jobs
+    live_write(conf, ssh_config(live_cfg()), 0o600)
+    command = ["ssh", "-F", conf, *(["-tt"] if sys.stdin.isatty() else []), f"gh-{m[1]}-{m[2] or 1}",
+               shlex.join(["bash", ".live/enter", *(["sh", "-c", a.args[0]] if len(a.args) == 1 else a.args)])]
+    os.execvp("ssh", command)
+
+
+def refresh_accounts():
+    """On a machine whose list is kept elsewhere ("manager" in runners.json): fetch it, at most every 10 minutes."""
+    stamp = Path(ROOM_FILE).with_name("accounts-fetched")
+    try:
+        if not json.loads(Path(CONFIG).read_text()).get("manager") or stamp.exists() and time.time() - stamp.stat().st_mtime < 600:
+            return
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "cloud-runners"), "pull"], check=True, capture_output=True, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print(f"cloud-run: using the accounts known here; the list was not fetched ({type(e).__name__})", file=sys.stderr)
 
 
 def cmd_run(a):
+    refresh_accounts()
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     if a.ref:
         repo, ref, cleanup = a.repo, a.ref, None
@@ -883,7 +1050,7 @@ def cmd_run(a):
     live = live_open(r, rid, a, repo, shards)
     if live:
         fields["live"] = live
-        print(f"cloud-run {rid}: enter it while it runs: live sh gh/{rid[-6:]}/1", file=sys.stderr)
+        print(f"cloud-run {rid}: enter it while it runs: cloud-run ssh {rid[-6:]}/1", file=sys.stderr)
     names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
     mirror_cache = not a.no_cache and os.environ.get("CLOUD_RUN_MIRROR_CACHE") == "1"
     if mirror_cache:
@@ -1063,6 +1230,16 @@ def main():
     mp = sub.add_parser("room", help="free jobs of each pooled account")
     mp.add_argument("--json", action="store_true")
     sub.add_parser("runners", help="list configured harnesses")
+    pp = sub.add_parser("ps", help="jobs that can be entered now")
+    pp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("ssh", help="enter a running job")
+    sp.add_argument("job", help="ID or ID/SHARD, from `cloud-run ps`")
+    gp = sub.add_parser("ssh-config", help="~/.ssh/config lines for `ssh gh-ID-SHARD`")
+    gp.add_argument("--key", help="the private key whose public half `cloud-runners keys` holds")
+    gp.add_argument("--via", help="the ssh name of the server that holds the tunnels (default: from runners.json)")
+    sub.add_parser("live-grant")
+    for name in ("live-close", "live-connect", "live-hostkey"):
+        sub.add_parser(name).add_argument("name")
     cp = sub.add_parser("cache", help="list, pull, push or clear the build caches")
     cp.add_argument("action", choices=["list", "pull", "push", "clear"])
     cp.add_argument("--repo")
@@ -1088,6 +1265,12 @@ def main():
         cmd_room(a)
     elif a.cmd == "cache":
         cmd_cache(a)
+    elif a.cmd in ("ps", "ssh", "ssh-config"):
+        {"ps": cmd_ps, "ssh": cmd_ssh, "ssh-config": cmd_ssh_config}[a.cmd](a)
+    elif a.cmd == "live-grant":
+        cmd_live_grant()
+    elif a.cmd.startswith("live-"):
+        {"live-close": cmd_live_close, "live-connect": cmd_live_connect, "live-hostkey": cmd_live_hostkey}[a.cmd](a.name)
     else:
         cfg = json.loads(Path(CONFIG).read_text())
         for n, r in cfg["runners"].items():

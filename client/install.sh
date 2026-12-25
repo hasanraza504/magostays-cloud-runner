@@ -8,7 +8,7 @@
 set -euo pipefail
 name=${1:?name}; harness=${2:?owner/harness}; user=${3:?gh user}; default=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
-install -m 755 "$here/cloud-run" /usr/local/bin/cloud-run
+install -m 755 "$here/cloud-run" "$here/cloud-runners" /usr/local/bin/
 dir="$HOME/.config/cloud-runner"; mkdir -p "$dir"; chmod 700 "$dir"
 key="$dir/$name.agekey"
 [ -f "$key" ] || age-keygen -o "$key" 2>/dev/null

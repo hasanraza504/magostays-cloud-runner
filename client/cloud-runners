@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""cloud-runners: manage the GitHub accounts that cloud-run shares its work over, on every machine at once.
+
+One machine, the manager, holds the list; it is the one with "hosts" in runners.json. A machine with "manager": SSH_HOST
+sends every command there and then fetches the new list; `cloud-run run` there also fetches it every 10 minutes.
+
+  cloud-runners list                        the accounts, what they run now, and which machine uses which
+  cloud-runners check [NAME]                is every account complete, up to date and safe? exit 1 when not
+  cloud-runners add LOGIN [--jobs N] [--keep N] [--token-stdin]
+                                            set an account up, prove it with a run, then share work with it. Again: repair
+  cloud-runners pause NAME                  no new runs for it; everything stays in place
+  cloud-runners resume NAME
+  cloud-runners remove NAME [--dry-run]     no new runs, and its access is taken back: deploy keys, secrets, local keys
+  cloud-runners keys [add NAME < PUB | remove NAME]      who may ssh into a running job
+  cloud-runners sync                        give every machine this list and this client
+  cloud-runners publish                     push the harness to every account
+
+Each account has its own copy of the harness, its own cache and env keys and its own read-only deploy key per source, so one can
+be removed without touching the others. Logins are never copied between machines: --token-stdin installs the token you give.
+"""
+import argparse
+import base64
+import concurrent.futures
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+_loader = SourceFileLoader("cloud_run", str(HERE / "cloud-run"))
+run = importlib.util.module_from_spec(importlib.util.spec_from_loader(_loader.name, _loader))
+_loader.exec_module(run)
+
+CONFIG = Path(run.CONFIG)
+KEYS = CONFIG.parent
+PROGRAMS = ("cloud-run", "cloud-runners")
+SHARED = ("harness", "gh_user", "env_recipient", "jobs", "keep")   # what machines share about an account
+SECRETS = {"CACHE_AGE_KEY": "cache", "ENV_AGE_KEY": "env"}
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+
+
+def die(msg, code=2):
+    print(f"cloud-runners: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load():
+    return json.loads(CONFIG.read_text())
+
+
+def save(path, text, mode=0o600):
+    """Write PATH whole or not at all, and keep the version before it."""
+    path = Path(path)
+    if path.exists():
+        if path.read_text() == text:
+            return False
+        shutil.copy2(path, f"{path}.before")
+    fd = os.open(f"{path}.new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(f"{path}.new", mode)
+    os.replace(f"{path}.new", path)
+    return True
+
+
+def store(cfg):
+    return save(CONFIG, json.dumps(cfg, indent=1) + "\n")
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def public(key):
+    p = sh(["age-keygen", "-y", str(key)])
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def account(cfg, name):
+    """(name, runner) by the runner's name or its GitHub login."""
+    for n, r in cfg["runners"].items():
+        if name in (n, r["gh_user"]) and n in managed(cfg):
+            return n, r
+    die(f"no account {name!r}; have {', '.join(managed(cfg))}")
+
+
+def managed(cfg):
+    """The accounts this tool looks after; other entries of runners.json belong to that machine alone."""
+    return [n for n in cfg.get("managed", cfg.get("pool", [])) if n in cfg["runners"]]
+
+
+def api(path, user, jq=None, method=None):
+    p = run.gh(["api", *(["-X", method] if method else ["--paginate"]), path, *(["-q", jq] if jq else [])], user, check=False)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def secrets(r):
+    out = api(f"repos/{r['harness']}/actions/secrets?per_page=100", r["gh_user"], ".secrets[].name")
+    return None if out is None else set(out.split())
+
+
+def sources(cfg):
+    """{secret name: OWNER/REPO} of the private sources that the default account can read."""
+    want = {s for s in secrets(cfg["runners"][cfg["default"]]) or () if s.startswith("SRC_KEY_")}
+    found = {}
+    for user in run.gh_users():
+        if len(found) == len(want):
+            break
+        for repo in (api("user/repos?per_page=100&affiliation=owner,collaborator,organization_member", user, ".[].full_name") or "").split():
+            if run.source_secret(repo) in want:
+                found.setdefault(run.source_secret(repo), repo)
+    return found, want - set(found)
+
+
+# ---------------------------------------------------------------- machines
+
+def shared(cfg):
+    """What every machine gets: the accounts and the programs. No secret is in it."""
+    return {"default": cfg["default"], "pool": cfg.get("pool", []), "managed": managed(cfg),
+            "runners": {n: {k: cfg["runners"][n][k] for k in SHARED if k in cfg["runners"][n]} for n in managed(cfg)},
+            "programs": {p: base64.b64encode((HERE / p).read_bytes()).decode() for p in PROGRAMS}}
+
+
+def signed_in(user):
+    return sh(["gh", "auth", "token", "--user", user]).returncode == 0
+
+
+def locked():
+    """One change at a time on this machine. Keep the result open for as long as the change takes."""
+    f = open(KEYS / "manage.lock", "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def apply(new):
+    """Take over the manager's list here. An account without a login on this machine is left out of its pool."""
+    with locked():
+        _apply(new)
+
+
+def _apply(new):
+    cfg = load()
+    if cfg.get("hosts"):
+        die("apply: this machine is the manager")
+    if new["default"] not in new["runners"] or cfg["default"] not in cfg["runners"]:
+        die("apply: the list has no default account")
+    key = cfg["runners"][cfg["default"]]["key"]
+    live = cfg["runners"][cfg["default"]].get("live")
+    for gone in set(managed(cfg)) - set(new["managed"]):
+        if gone != cfg["default"]:
+            del cfg["runners"][gone]
+    for n, r in new["runners"].items():
+        mine = {**{k: v for k, v in cfg["runners"].get(n, {}).items() if k not in SHARED}, **r}
+        mine.setdefault("key", key)
+        if live:
+            mine["live"] = live
+        cfg["runners"][n] = mine
+    usable = [n for n in new["managed"] if signed_in(cfg["runners"][n]["gh_user"])]
+    cfg["managed"], cfg["pool"] = new["managed"], [n for n in new["pool"] if n in usable]
+    store(cfg)
+    for p, body in new["programs"].items():
+        if p in PROGRAMS:
+            text = base64.b64decode(body).decode()
+            compile(text, p, "exec")
+            save(Path("/usr/local/bin") / p, text, 0o755)
+    print(json.dumps({"pool": cfg["pool"], "no_login": [cfg["runners"][n]["gh_user"] for n in new["managed"] if n not in usable]}))
+
+
+def remote(host, args, **kw):
+    return sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, shlex.join(args)], **{"timeout": 60, **kw})
+
+
+def push(host, body):
+    """Apply the list on HOST. The new program does it, so the first time needs nothing there."""
+    boot = 'd=$(mktemp -d) && trap "rm -rf $d" EXIT && cat > $d/in && python3 -c "import base64,json,sys\nb=json.load(open(sys.argv[1]+\'/in\'))\n' \
+           'for p,t in b[\'programs\'].items(): open(sys.argv[1]+\'/\'+p,\'wb\').write(base64.b64decode(t))" $d && python3 $d/cloud-runners apply < $d/in'
+    return sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, f"bash -c {shlex.quote(boot)}"], input=body, timeout=90)
+
+
+def cmd_sync(cfg, quiet=False):
+    """Every machine in "hosts"; returns those that failed."""
+    body, bad = json.dumps(shared(cfg)), []
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for host, r in zip(cfg.get("hosts", []), pool.map(lambda h: _try(push, h, body), cfg.get("hosts", []))):
+            try:
+                got = json.loads(r.stdout.strip().splitlines()[-1])
+                if not quiet or got["no_login"]:
+                    print(f"{host}: {len(got['pool'])} account(s)" + (f"; not signed in: {', '.join(got['no_login'])}" if got["no_login"] else ""))
+            except (ValueError, IndexError, KeyError):
+                bad.append(host)
+                print(f"{host}: FAILED, it keeps its old list: {(r.stderr or r.stdout).strip()[-200:]}", file=sys.stderr)
+    return bad
+
+
+def _try(f, *args):
+    try:
+        return f(*args)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess([], 1, "", str(e))
+
+
+def pull(cfg):
+    """On a machine the manager cannot reach: fetch the list from it."""
+    r = remote(cfg["manager"], ["cloud-runners", "export"])
+    if r.returncode:
+        die(f"{cfg['manager']} did not answer: {r.stderr.strip()[-200:]}", 1)
+    apply(json.loads(r.stdout))
+
+
+# ---------------------------------------------------------------- accounts
+
+def problems(cfg, name, head=None, want=None):
+    """What is wrong with one account, in words."""
+    r = cfg["runners"][name]
+    user, repo, out = r["gh_user"], r["harness"], []
+    if not signed_in(user):
+        return [f"no gh login for {user} here"]
+    info = api(f"repos/{repo}", user, r'"\(.full_name) \(.visibility) \(.archived)"')
+    if info is None:
+        return [f"{repo} does not answer"]
+    if info.split()[0].lower() != repo.lower():
+        return [f"{repo} now leads to {info.split()[0]}"]
+    if info.split()[1:] != ["public", "false"]:
+        out.append(f"{repo} is {info.split()[1]}{' and archived' if info.endswith('true') else ''}; free minutes need a public one")
+    if head and api(f"repos/{repo}/commits/main", user, ".sha") != head:
+        out.append("its harness is not the current one: cloud-runners publish")
+    have = secrets(r)
+    if have is None:
+        return [*out, "its secrets cannot be listed"]
+    out += [f"secret {s} is missing" for s in SECRETS if s not in have]
+    if want and want - have:
+        out.append(f"{len(want - have)} source(s) without a key: cloud-runners add {user}")
+    if have - set(SECRETS) - {s for s in have if s.startswith("SRC_KEY_")}:
+        out.append(f"unknown secrets: {', '.join(sorted(have - set(SECRETS) - {s for s in have if s.startswith('SRC_KEY_')}))}")
+    var = dict(line.split(" ", 1) for line in (api(f"repos/{repo}/actions/variables?per_page=100", user, r'.variables[]|"\(.name) \(.value)"') or "").splitlines())
+    for v, expect in (("RESULT_RECIPIENT", public(r["key"])), ("SILENT_LOG_RECIPIENT", public(r["key"])), ("ENV_RECIPIENT", r.get("env_recipient"))):
+        if not expect or var.get(v) != expect:
+            out.append(f"{v} is not this machine's key")
+    if api(f"repos/{repo}/actions/permissions", user, ".enabled") != "true":
+        out.append("Actions is switched off")
+    others = [x for x in (api(f"repos/{repo}/collaborators?per_page=100", user, ".[].login") or "").split() if x.lower() != repo.split("/")[0].lower()]
+    if others:
+        out.append(f"other people can reach it: {', '.join(others)}")
+    if api(f"repos/{repo}/releases/tags/cache", user, ".id") is None:
+        out.append('the "cache" release is missing')
+    return out
+
+
+def model(cfg):
+    """(harness commit, source secrets) of the default account, which the others must match."""
+    first = cfg["runners"][cfg["default"]]
+    return api(f"repos/{first['harness']}/commits/main", first["gh_user"], ".sha"), \
+        {s for s in secrets(first) or () if s.startswith("SRC_KEY_")}
+
+
+def cmd_check(cfg, name=None):
+    names = [account(cfg, name)[0]] if name else managed(cfg)
+    head, want = model(cfg)
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for n, found in zip(names, pool.map(lambda n: problems(cfg, n, head, want), names)):
+            print(f"{n} ({cfg['runners'][n]['gh_user']}): " + ("ok" if not found else "\n  - ".join(["", *found]).lstrip()))
+            bad += bool(found)
+    for f in sorted(KEYS.glob("*.agekey")) + [CONFIG]:
+        if f.stat().st_mode & 0o077:
+            print(f"{f} can be read by others: chmod 600 {f}")
+            bad += 1
+    mine = {p: hashlib.sha256((HERE / p).read_bytes()).hexdigest() for p in PROGRAMS}
+
+    def machine(host):
+        r = _try(remote, host, ["sha256sum", *(f"/usr/local/bin/{p}" for p in PROGRAMS)])
+        return [line.split()[0] for line in r.stdout.splitlines() if line] == list(mine.values())
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for host, same in zip(cfg.get("hosts", []), pool.map(machine, cfg.get("hosts", []))):
+            print(f"{host}: " + ("ok" if same else "another client, or no answer: cloud-runners sync"))
+            bad += not same
+    return 1 if bad else 0
+
+
+def cmd_list(cfg):
+    pool = run.pooled(cfg)
+    states, _ = run.accounts({**cfg, "pool": pool})
+    for n in managed(cfg):
+        r, s = cfg["runners"][n], states.get(n)
+        state = "paused" if n not in cfg.get("pool", []) else "no answer" if not s else \
+            f"{s['running']} running, {s['jobs'] - s['running']} waiting, room for {max(0, s['limit'] - s['jobs'])} of {s['limit']}"
+        print(f"{n:<14} {r['gh_user']:<16} {state}{' (default)' if n == cfg['default'] else ''}{', ' + str(r['keep']) + ' kept for other work' if r.get('keep') else ''}")
+    print(f"machines: this one, {', '.join(cfg.get('hosts', [])) or 'no others'}")
+
+
+def login(user, token, host=None):
+    """Sign USER in here, or on HOST, with a token the person gave. The login in use before stays the active one."""
+    script = f'''set -e; was=$(gh auth status 2>&1 | grep -B1 "Active account: true" | sed -nE "s/.*account ([^ ]+).*/\\1/p" | head -1)
+gh auth login --hostname github.com --git-protocol https --with-token
+if [ -n "$was" ]; then gh auth switch --user "$was" >/dev/null 2>&1; fi
+gh auth token --user {user} >/dev/null'''
+    cmd = ["bash", "-c", script] if not host else ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, f"bash -c {shlex.quote(script)}"]
+    return sh(cmd, input=token, timeout=60)
+
+
+def cmd_add(cfg, a):
+    user = a.login
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", user):
+        die("that is not a GitHub login")
+    if a.token_stdin:
+        token = sys.stdin.read().strip()
+        who = sh(["gh", "api", "user", "-q", ".login"], env=dict(os.environ, GH_TOKEN=token)).stdout.strip()
+        if who.lower() != user.lower():
+            die(f"the token belongs to {who or 'nobody'}, not {user}")
+        for host in (None, *cfg.get("hosts", [])):
+            if _try(login, user, token, host).returncode:
+                print(f"{host or 'this machine'}: could not sign {user} in", file=sys.stderr)
+    if not signed_in(user):
+        die(f"{user} is not signed in here: gh auth login, or --token-stdin < FILE with a token (scopes repo, workflow, read:org)")
+    name = next((n for n in cfg["runners"] if cfg["runners"][n]["gh_user"].lower() == user.lower() and n in managed(cfg)), None)
+    if not name:
+        i = 2
+        while f"{cfg['default']}-{i}" in cfg["runners"] or (KEYS / f"{cfg['default']}-{i}-env.agekey").exists():
+            i += 1
+        name = f"{cfg['default']}-{i}"
+    base = cfg["runners"][cfg["default"]]
+    repo = f"{user}/{base['harness'].split('/')[1]}"
+    r = {**{"harness": repo, "gh_user": user, "key": base["key"], "jobs": 5}, **({"live": base["live"]} if "live" in base else {}), **cfg["runners"].get(name, {})}
+    if a.jobs:
+        r["jobs"] = a.jobs
+    if a.keep is not None:
+        r["keep"] = a.keep
+    print(f"{name}: {repo}")
+    if (api(f"repos/{repo}", user, ".full_name") or "").lower() != repo.lower():
+        run.gh(["repo", "create", repo, "--public", "--description", "Runs checks on GitHub's runners with private, encrypted output"], user)
+    if name != cfg["default"]:
+        for secret, kind in SECRETS.items():
+            key = KEYS / f"{name}-{kind}.agekey"
+            if not key.exists():
+                old = os.umask(0o077)
+                subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+                os.umask(old)
+            run.gh(["secret", "set", secret, "-R", repo], user, stdin=key.read_text())
+        r["env_recipient"] = public(KEYS / f"{name}-env.agekey")
+        for v, value in (("RESULT_RECIPIENT", public(r["key"])), ("SILENT_LOG_RECIPIENT", public(r["key"])),
+                         ("CACHE_RECIPIENT", public(KEYS / f"{name}-cache.agekey")), ("ENV_RECIPIENT", r["env_recipient"])):
+            run.gh(["variable", "set", v, "-R", repo, "-b", value], user)
+    publish(cfg, [r])
+    if api(f"repos/{repo}/releases/tags/cache", user, ".id") is None:
+        run.gh(["release", "create", "cache", "-R", repo, "--prerelease", "--title", "Build cache", "--notes",
+                "Encrypted build caches written by the runner (age). Unreadable without its key."], user)
+    found, unknown = sources(cfg)
+    have = secrets(r) or set()
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda x: run.add_source({**r, "name": name}, argparse.Namespace(repo=x, force=False)), [x for s, x in found.items() if s not in have]))
+    if unknown:
+        print(f"no login here can see the source of: {', '.join(sorted(unknown))}", file=sys.stderr)
+    cfg["runners"][name] = r
+    cfg["managed"] = [*managed(cfg), *([name] if name not in managed(cfg) else [])]
+    store(cfg)   # known, but not in the pool until it has proved itself
+    for _ in range(20):   # GitHub takes a moment to know a new repository's workflow
+        if api(f"repos/{repo}/actions/workflows/run.yml", user, ".state") == "active":
+            break
+        time.sleep(3)
+    bad = problems(cfg, name, *model(cfg))
+    if bad:
+        die(f"{name} is not complete, so it gets no work: {'; '.join(bad)}", 1)
+    probe = next(iter(found.values()), repo)
+    with tempfile.TemporaryDirectory() as t:
+        head = api(f"repos/{probe}", run.user_with(probe, "admin") or user, ".default_branch")
+        p = sh([sys.executable, str(HERE / "cloud-run"), "run", probe, "cmd", "--runner", name, "--ref", head, "--node", "none", "--no-cache",
+                "--timeout", "5", "--reports-only", "--out", t, "--", "true"], timeout=600)
+    if p.returncode:
+        die(f"{name}: its test run failed, so it gets no work: {p.stderr.strip()[-300:]}", 1)
+    print(f"{name}: a test run on {probe} passed")
+    cfg["pool"] = [*cfg.get("pool", []), *([name] if name not in cfg.get("pool", []) else [])]
+    store(cfg)
+    return 1 if cmd_sync(cfg) else 0
+
+
+def out_of_pool(cfg, name, why):
+    if name == cfg["default"]:
+        die(f"{name} is the default: snapshots and app builds use it, so it cannot be {why}")
+    cfg["managed"], cfg["pool"] = managed(cfg), [n for n in cfg.get("pool", []) if n != name]
+
+
+def cmd_remove(cfg, a):
+    name, r = account(cfg, a.name)
+    user, repo = r["gh_user"], r["harness"]
+    out_of_pool(cfg, name, "removed")
+    title = f"{repo} (read-only)"
+    found, _ = sources(cfg)
+
+    def keys_of(source):
+        admin = run.user_with(source, "admin")
+        ids = (api(f"repos/{source}/keys?per_page=100", admin, f".[]|select(.title=={json.dumps(title)})|.id") or "").split() if admin else []
+        return [(source, admin, i) for i in ids]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        keys = [k for ks in pool.map(keys_of, found.values()) for k in ks]
+    have = sorted(secrets(r) or ()) if signed_in(user) else []
+    if a.dry_run:
+        print(f"would remove {name}: {len(keys)} deploy keys, {len(have)} secrets, its local keys, and switch Actions off in {repo}")
+        return 0
+    store(cfg)
+    if cmd_sync(cfg, quiet=True) and not a.force:
+        die("a machine still has the old list, so nothing was taken back yet; run it again, or with --force", 1)
+    if not a.force:
+        try:
+            jobs = run.account_now(r, {})["jobs"] if signed_in(user) else 0
+        except (OSError, ValueError, KeyError):   # suspended, or its login was withdrawn
+            die(f"{name} gets no new runs, but GitHub does not answer for {user}. If the account is gone, run this again with --force", 1)
+        if jobs:
+            die(f"{name} gets no new runs, but {jobs} job(s) are still there. Run this again when they end, or with --force", 1)
+    left = []
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for (source, _, _), gone in zip(keys, pool.map(lambda k: api(f"repos/{k[0]}/keys/{k[2]}", k[1], method="DELETE") is not None, keys)):
+            left += [] if gone else [f"deploy key on {source}"]
+        for s, p in zip(have, pool.map(lambda s: run.gh(["secret", "delete", s, "-R", repo], user, check=False), have)):
+            left += [] if p.returncode == 0 else [f"secret {s}"]
+    if signed_in(user):
+        run.gh(["api", "-X", "PUT", f"repos/{repo}/actions/permissions", "-F", "enabled=false"], user, check=False)
+    if left:
+        die(f"{name} gets no runs, but these are still there: {', '.join(left)}. Run it again", 1)
+    del cfg["runners"][name]
+    cfg["managed"].remove(name)
+    store(cfg)
+    for kind in SECRETS.values():
+        (KEYS / f"{name}-{kind}.agekey").unlink(missing_ok=True)
+    bad = cmd_sync(cfg)
+    print(f"removed {name}: {len(keys)} deploy keys and {len(have)} secrets. {repo} and the login of {user} are still there; delete them by hand if you want")
+    return 1 if bad else 0
+
+
+def publish(cfg, runners):
+    """Push the harness this machine keeps ("source" in runners.json) to RUNNERS."""
+    d = cfg.get("source") or die('runners.json names no "source", the checkout of the harness')
+    if sh(["git", "-C", d, "branch", "--show-current"]).stdout.strip() != "main" or sh(["git", "-C", d, "status", "--porcelain"]).stdout.strip():
+        die(f"{d} must be on main without changes")
+    bad = 0
+    for r in runners:
+        p = run.git_push(d, r["harness"], "main:main", r["gh_user"], check=False)
+        ok = p if isinstance(p, bool) else getattr(p, "returncode", 1) == 0
+        print(f"{r['harness']}: " + ("current" if ok else "PUSH FAILED"))
+        bad += not ok
+    if bad:
+        die("not every account has the current harness", 1)
+
+
+def cmd_keys(cfg, a):
+    path = Path(run.LIVE_PEOPLE)
+    lines = [x for x in (path.read_text().splitlines() if path.exists() else []) if x.strip()]
+    if a.action == "list":
+        for x in lines:
+            p = sh(["ssh-keygen", "-lf", "-"], input=x + "\n").stdout.split()
+            print(f"{x.split()[2]:<24} {p[1] if len(p) > 1 else 'unreadable'}")
+        return 0
+    if not a.name or not NAME.fullmatch(a.name):
+        die("name the key: small letters, digits and dashes")
+    keep = [x for x in lines if x.split()[2] != a.name]
+    if a.action == "add":
+        part = sys.stdin.read(5000).split()
+        if len(part) < 2 or sh(["ssh-keygen", "-lf", "-"], input=" ".join(part[:2]) + "\n").returncode or "PRIVATE" in " ".join(part):
+            die("give one public key on stdin, like the content of id_ed25519.pub")
+        keep.append(f"{part[0]} {part[1]} {a.name}")
+    elif len(keep) == len(lines):
+        die(f"no key is called {a.name}")
+    save(path, "".join(x + "\n" for x in keep))
+    print(f"{a.name}: {'may enter' if a.action == 'add' else 'may no longer enter'} jobs that start from now on")
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="cloud-runners", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("list", "sync", "publish", "export", "apply", "pull"):
+        sub.add_parser(name)
+    sub.add_parser("check").add_argument("name", nargs="?")
+    q = sub.add_parser("add")
+    q.add_argument("login")
+    q.add_argument("--jobs", type=int, choices=range(1, 501), metavar="N", help="jobs it runs at once; more is noticed by itself (5)")
+    q.add_argument("--keep", type=int, choices=range(0, 501), metavar="N", help="jobs kept free on it for other work")
+    q.add_argument("--token-stdin", action="store_true")
+    for name in ("pause", "resume"):
+        sub.add_parser(name).add_argument("name")
+    q = sub.add_parser("remove")
+    q.add_argument("name")
+    q.add_argument("--dry-run", action="store_true")
+    q.add_argument("--force", action="store_true", help="also while its jobs run or a machine does not answer")
+    q = sub.add_parser("keys")
+    q.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove"])
+    q.add_argument("name", nargs="?")
+    a = p.parse_args()
+    cfg = load()
+    if a.cmd == "apply":
+        return apply(json.load(sys.stdin))
+    if a.cmd == "pull":
+        return pull(cfg)
+    if cfg.get("manager"):   # asked elsewhere: the manager does it, then this machine takes the new list
+        code = subprocess.run(["ssh", "-o", "BatchMode=yes", cfg["manager"], shlex.join(["cloud-runners", *sys.argv[1:]])]).returncode
+        if a.cmd in ("add", "pause", "resume", "remove", "sync"):
+            pull(cfg)
+        return code
+    if a.cmd == "export":
+        return print(json.dumps(shared(cfg)))
+    if a.cmd == "list":
+        return cmd_list(cfg)
+    if a.cmd == "check":
+        return cmd_check(cfg, a.name)
+    with locked():
+        cfg = load()
+        if a.cmd == "add":
+            return cmd_add(cfg, a)
+        if a.cmd == "remove":
+            return cmd_remove(cfg, a)
+        if a.cmd == "keys":
+            return cmd_keys(cfg, a)
+        if a.cmd == "publish":
+            return publish(cfg, [cfg["runners"][n] for n in managed(cfg)])
+        if a.cmd in ("pause", "resume"):
+            name, _ = account(cfg, a.name)
+            if a.cmd == "pause":
+                out_of_pool(cfg, name, "paused")
+            else:
+                bad = problems(cfg, name, *model(cfg))
+                if bad:
+                    die(f"{name} is not complete: {'; '.join(bad)}", 1)
+                cfg["managed"], cfg["pool"] = managed(cfg), [n for n in managed(cfg) if n in cfg.get("pool", []) or n == name]
+            store(cfg)
+        return 1 if cmd_sync(cfg) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

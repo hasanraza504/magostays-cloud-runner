@@ -25,9 +25,23 @@ for its limit whose harness has the source's key. An account that does not answe
   a new account fewer than 20: put in what it really runs. When more are seen to run, the client counts with that.
 - `cloud-run room` shows the free jobs. `cloud-run cancel` and `cloud-run logs` find the account of a run by themselves.
 - `cloud-run add-source OWNER/REPO` gives every harness of the pool a deploy key of its own.
-- `client/publish.sh` pushes this repository to all of them; they must stay the same.
 - Snapshots of local changes are pushed with the login of the `default` runner, or another one that may write to the source.
 - Each harness has its own caches, so the first run of a repository on a new account is a slow one.
+
+`cloud-runners` manages the accounts from one machine (`"hosts": [SSH_HOST, ...]` in its `runners.json`, and `"source"`, its
+checkout of this repository). A machine it cannot reach has `"manager": SSH_HOST` instead: commands given there go to the
+manager, and the list is fetched every 10 minutes when something runs.
+
+| Command | What it does |
+|---|---|
+| `cloud-runners list` / `check` | who is busy; what is missing, out of date or open to others |
+| `cloud-runners add LOGIN [--token-stdin]` | repository, keys, secrets, sources, then a test run; work only after that passed. Again: repair |
+| `cloud-runners pause` / `resume NAME` | stop and start giving it work |
+| `cloud-runners remove NAME [--dry-run]` | stop its work, then delete its deploy keys, secrets and local keys |
+| `cloud-runners keys [add NAME < PUB]` | the public keys that may enter running jobs |
+| `cloud-runners sync` / `publish` | the list and client to every machine; this repository to every account |
+
+An account needs a login (`gh auth login`) on each machine that uses it. A machine without one leaves the account out.
 
 ## Recipes
 
@@ -75,6 +89,14 @@ When the client's `runners.json` has a `live` entry (`server`, `user`, `server_k
 localhost and opens a tunnel to that server (`lib/live_shell.py`). The keys are made for the one run and travel in the
 `live` input, encrypted like `env`. The tunnel key can only listen on the run's own ports on the server's localhost, and is
 removed when the run ends. The step cannot fail the job. `CLOUD_RUN_LIVE=0` leaves it out.
+
+Another machine has `"live": {"via": SSH_HOST, "key": PRIVATE_KEY}` and asks that server for the keys of its runs over ssh. Every
+machine and person whose public key is in `cloud-runners keys` can enter any of the jobs:
+
+- `cloud-run ps`, then `cloud-run ssh ID[/SHARD] [-- COMMAND]`: in the checkout, with the recipe's environment.
+- `cloud-run ssh-config [--via SSH_HOST] >> ~/.ssh/config`, then `ssh gh-ID-SHARD`, `scp`, `rsync` or an editor.
+
+The job's host key is made for the run and checked, so nothing is trusted on first use.
 
 ## Caches
 
