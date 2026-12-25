@@ -287,8 +287,15 @@ jobs:
           gh release upload cache "$RUNNER_TEMP/$NAME" -R "$GITHUB_REPOSITORY" --clobber
           echo "build cache saved: $(du -h "$RUNNER_TEMP/$NAME" | cut -f1)"
           rm -f "$RUNNER_TEMP/$NAME"
-      - name: Save node_modules
+      - name: Check that node_modules is complete
+        # A cmd run installs what it wants. Every later run trusts this cache, so only a full install is saved.
+        id: nmc
         if: always() && steps.nm.outcome == 'success' && steps.nm.outputs.cache-hit != 'true' && hashFiles('src/node_modules/.package-lock.json') != ''
+        run: |
+          missing=$(python3 harness/lib/deps_missing.py src)
+          if [ -z "$missing" ]; then echo "complete=true" >> "$GITHUB_OUTPUT"; else echo "node_modules not saved, without:" $missing; fi
+      - name: Save node_modules
+        if: always() && steps.nmc.outputs.complete == 'true'
         uses: actions/cache/save@v4
         with:
           path: |

@@ -1,16 +1,22 @@
 # deps: install the source's npm dependencies (the root and every tools/*/ package with its own
-# lockfile), unless node_modules came from the cache for these exact lockfiles. Sourced by recipes.
+# lockfile). What the cache restored for these exact lockfiles is kept; a folder it lacks is installed.
+# Sourced by recipes.
 deps() {
   [ -f package-lock.json ] || return 0
+  local d dirs
   if [ "${NM_HIT:-}" = true ] && [ -d node_modules ]; then
-    echo "node_modules from the cache"
-    return 0
+    dirs=$(python3 "$HARNESS/lib/deps_missing.py" .) || return 1
+    if [ -z "$dirs" ]; then
+      echo "node_modules from the cache"
+      return 0
+    fi
+    echo "node_modules from the cache, without: $(echo $dirs)"
+  else
+    dirs=$(for d in . tools/*/; do [ -f "$d/package-lock.json" ] && echo "$d"; done; true)
   fi
-  local d
-  for d in . tools/*/; do
-    [ -f "$d/package-lock.json" ] || continue
-    (cd "$d" && npm ci --no-audit --no-fund >>"$OUT/npm-ci.log" 2>&1) || { echo "npm ci failed in $d"; tail -40 "$OUT/npm-ci.log"; return 1; }
-  done
+  while IFS= read -r d; do
+    (cd "$d" && npm ci --no-audit --no-fund >>"$OUT/npm-ci.log" 2>&1 </dev/null) || { echo "npm ci failed in $d"; tail -40 "$OUT/npm-ci.log"; return 1; }
+  done <<<"$dirs"
 }
 
 # browsers: the Playwright browsers of the source's own Playwright version, with their system
