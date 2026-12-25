@@ -249,7 +249,8 @@ def problems(cfg, name, head=None, want=None):
             out.append(f"{v} is not this machine's key")
     if api(f"repos/{repo}/actions/permissions", user, ".enabled") != "true":
         out.append("Actions is switched off")
-    others = [x for x in (api(f"repos/{repo}/collaborators?per_page=100", user, ".[].login") or "").split() if x.lower() != repo.split("/")[0].lower()]
+    ours = set(run.gh_users())
+    others = [x for x in (api(f"repos/{repo}/collaborators?per_page=100", user, ".[].login") or "").split() if x not in ours]
     if others:
         out.append(f"other people can reach it: {', '.join(others)}")
     if api(f"repos/{repo}/releases/tags/cache", user, ".id") is None:
