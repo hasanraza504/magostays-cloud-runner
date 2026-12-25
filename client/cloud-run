@@ -20,8 +20,8 @@ sync those blobs with ~/.cache/cloud-runner/<runner>/ around a run.
   cloud-run runners                                      configured harnesses
 
 Accounts: each GitHub account has its own limit of jobs at once. With "pool": [NAME, ...] in runners.json, a run
-without --runner goes to the account with the most free jobs that can read the source. "jobs" (20) is an account's
-limit and "keep" (0) what is left free on it for other work.
+without --runner goes to the account that can read the source and gets to it soonest. "jobs" (20) is how many an account
+runs at once, more once more are seen to run, and "keep" (0) what is left free on it for other work.
 
 Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite. Config:
 ~/.config/cloud-runner/runners.json.
@@ -80,7 +80,8 @@ def pooled(cfg):
 
 
 def account_now(r, seen):
-    """{jobs, sources} of a runner's account: its unfinished jobs in all its repos, and the secrets its harness has.
+    """{jobs, running, sources} of a runner's account: its unfinished jobs in all its repos, those of them that GitHub
+    has started, and the secrets its harness has.
     SEEN keeps each answer with its ETag: GitHub does not count a request whose answer is still the same against the
     account's 5,000 an hour, so a long queue costs next to nothing. Raises when the account does not answer."""
     import concurrent.futures
@@ -105,17 +106,18 @@ def account_now(r, seen):
         repos = ask(f"users/{r['gh_user']}/repos?per_page=100", lambda v: [x["full_name"] for x in v])
         runs = [f"{n}/actions/runs/{i}" for n, got in zip(repos, pool.map(lambda n: ask(
             f"repos/{n}/actions/runs?per_page=50", lambda v: [x["id"] for x in v["workflow_runs"] if x["status"] != "completed"]), repos)) for i in got]
-        jobs = sum(pool.map(lambda n: ask(
-            f"repos/{n}/jobs?per_page=100", lambda v: sum(x["status"] != "completed" for x in v["jobs"])), runs))
-        state = {"jobs": jobs, "sources": [x for x in secrets.result() if x.startswith("SRC_KEY_")]}
+        jobs = [x for got in pool.map(lambda n: ask(
+            f"repos/{n}/jobs?per_page=100", lambda v: [x["status"] for x in v["jobs"] if x["status"] != "completed"]), runs) for x in got]
+        state = {"jobs": len(jobs), "running": jobs.count("in_progress"), "sources": [x for x in secrets.result() if x.startswith("SRC_KEY_")]}
     seen.clear()
     seen.update(used)
     return state
 
 
-def account_room(r, state):
-    """Jobs that may start on the account now. Below zero: how many wait for one."""
-    return r.get("jobs", 20) - r.get("keep", 0) - state["jobs"]
+def account_limit(r, most=0):
+    """Jobs the account runs at once for us. MOST: the most that were seen to run, as GitHub gives a new account fewer
+    than 20 and raises that without a word."""
+    return max(1, max(r.get("jobs", 20), most) - r.get("keep", 0))
 
 
 def accounts(cfg, take=None):
@@ -143,10 +145,12 @@ def accounts(cfg, take=None):
             with concurrent.futures.ThreadPoolExecutor(len(old)) as pool:
                 for n, state in zip(old, pool.map(look, old)):
                     known[n].update(at=time.time(), state=state)
-        states = {n: known[n]["state"] for n in names}
+                    if state:
+                        known[n]["most"] = max(known[n].get("most", 0), state["running"])
+        states = {n: known[n]["state"] and {**known[n]["state"], "limit": account_limit(cfg["runners"][n], known[n].get("most", 0))} for n in names}
         chosen = take(states) if take else None
         if chosen and states.get(chosen[0]):
-            states[chosen[0]]["jobs"] += chosen[1]
+            known[chosen[0]]["state"]["jobs"] += chosen[1]
         tmp = f"{ROOM_FILE}.{os.getpid()}"
         with open(tmp, "w") as f:
             json.dump(known, f)
@@ -154,9 +158,10 @@ def accounts(cfg, take=None):
     return states, chosen and chosen[0]
 
 
-def pick_runner(repo, shards, count=True):
-    """The runner for SHARDS jobs on REPO: the most free account whose harness has the source's key. A repo that no
-    harness has a key for is public, and any will do. The default runs it whenever that cannot be told."""
+def pick_runner(repo, shards):
+    """The runner for SHARDS jobs on REPO: the account with the least work for its limit, of those whose harness has the
+    source's key. A repo that no harness has a key for is public, and any will do. The default runs it whenever that
+    cannot be told."""
     try:
         with open(CONFIG) as f:
             cfg = json.load(f)
@@ -169,8 +174,7 @@ def pick_runner(repo, shards, count=True):
     def take(states):
         up = [n for n in names if states[n]]
         able = [n for n in up if source_secret(repo) in states[n]["sources"]] or (up if len(up) == len(names) else [])
-        name = max(able, key=lambda n: account_room(cfg["runners"][n], states[n]), default=cfg["default"])
-        return name, shards if count else 0
+        return min(able, key=lambda n: (states[n]["jobs"] + shards) / states[n]["limit"], default=cfg["default"]), shards
     try:
         return runner_config(accounts(cfg, take)[1])
     except OSError as e:
@@ -999,13 +1003,14 @@ def cmd_room(a):
     with open(CONFIG) as f:
         cfg = json.load(f)
     states, _ = accounts(cfg)
-    out = {n: {"account": cfg["runners"][n]["gh_user"], "limit": cfg["runners"][n].get("jobs", 20) - cfg["runners"][n].get("keep", 0),
-               "jobs": s and s["jobs"], "room": s and max(0, account_room(cfg["runners"][n], s))} for n, s in states.items()}
+    out = {n: {"account": cfg["runners"][n]["gh_user"], "limit": s["limit"] if s else account_limit(cfg["runners"][n]),
+               "jobs": s and s["jobs"], "running": s and s["running"], "room": s and max(0, s["limit"] - s["jobs"])} for n, s in states.items()}
     if a.json:
         print(json.dumps(out))
         return
     for n, x in out.items():
-        print(f"{n} ({x['account']}): " + ("no answer" if x["jobs"] is None else f"{x['jobs']} jobs, {x['room']} of {x['limit']} free"))
+        print(f"{n} ({x['account']}): " + ("no answer" if x["jobs"] is None else
+                                     f"{x['running']} running, {x['jobs'] - x['running']} waiting, {x['room']} of {x['limit']} free"))
 
 
 def cmd_logs(a):

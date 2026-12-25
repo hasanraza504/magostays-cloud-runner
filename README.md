@@ -18,10 +18,11 @@ Use it through the client on the owner's machine:
 ## More than one account
 
 GitHub limits the jobs one account runs at once, so the same harness can live on several accounts. `runners.json` names
-them, and `"pool": ["first", "second"]` shares the work: a run without `--runner` goes to the account with the most free
-jobs whose harness has the source's key. An account that does not answer gets nothing, and `default` runs what is left.
+them, and `"pool": ["first", "second"]` shares the work: a run without `--runner` goes to the account with the least work
+for its limit whose harness has the source's key. An account that does not answer gets nothing, and `default` runs what is left.
 
-- `"jobs"` is an account's limit (20) and `"keep"` what stays free on it for other work (0).
+- `"jobs"` is how many jobs an account runs at once (20) and `"keep"` what stays free on it for other work (0). GitHub gives
+  a new account fewer than 20: put in what it really runs. When more are seen to run, the client counts with that.
 - `cloud-run room` shows the free jobs. `cloud-run cancel` and `cloud-run logs` find the account of a run by themselves.
 - `cloud-run add-source OWNER/REPO` gives every harness of the pool a deploy key of its own.
 - `client/publish.sh` pushes this repository to all of them; they must stay the same.

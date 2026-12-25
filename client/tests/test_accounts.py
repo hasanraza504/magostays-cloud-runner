@@ -34,9 +34,9 @@ class AccountsTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def write(self, **more):
+    def write(self, jobs_two=20, **more):
         runners = {n: {"harness": f"{n}/runner", "gh_user": n, "key": "k"} for n in ("one", "two")}
-        runners["one"]["keep"] = 4
+        runners["one"]["keep"], runners["two"]["jobs"] = 4, jobs_two
         with open(self.config, "w") as f:
             json.dump({"default": "one", "runners": runners, **more}, f)
 
@@ -44,10 +44,26 @@ class AccountsTest(unittest.TestCase):
         self.asked.append(r["gh_user"])
         if self.now[r["gh_user"]] is None:
             raise OSError("suspended")
-        return json.loads(json.dumps(self.now[r["gh_user"]]))
+        return {"running": 0, **json.loads(json.dumps(self.now[r["gh_user"]]))}
 
     def pick(self, shards=1, repo="Org/web-app"):
         return client.pick_runner(repo, shards)["name"]
+
+    def test_a_small_account_gets_its_share(self):
+        self.write(pool=["one", "two"], jobs_two=5)
+        self.assertEqual([self.pick() for _ in range(8)].count("two"), 2)       # 16 against 5
+        self.now["one"]["jobs"], self.now["two"]["jobs"] = 60, 6
+        os.unlink(client.ROOM_FILE)
+        self.assertEqual(self.pick(), "two")
+
+    def test_the_limit_follows_what_github_really_runs(self):
+        self.write(pool=["one", "two"], jobs_two=5)
+        self.now["two"].update(jobs=12, running=9)
+        client.accounts(json.load(open(self.config)))
+        self.now["two"].update(jobs=0, running=0)
+        with mock.patch.object(client, "ROOM_FRESH", 0):
+            states, _ = client.accounts(json.load(open(self.config)))
+        self.assertEqual((states["one"]["limit"], states["two"]["limit"]), (16, 9))
 
     def test_the_freest_account_gets_the_run(self):
         self.now["two"]["jobs"] = 10
@@ -103,7 +119,7 @@ class AccountsTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", urlopen), mock.patch.object(client, "token", return_value="t"):
             for _ in range(3):
                 seen = json.loads(json.dumps(seen))
-                self.assertEqual(REAL_ACCOUNT_NOW(r, seen), {"jobs": 2, "sources": [WEB]})
+                self.assertEqual(REAL_ACCOUNT_NOW(r, seen), {"jobs": 2, "running": 1, "sources": [WEB]})
         self.assertEqual(sorted(full), sorted(answers))
 
     def test_room(self):
