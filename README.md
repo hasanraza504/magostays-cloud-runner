@@ -40,6 +40,10 @@ manager, and the list is fetched every 10 minutes when something runs.
 | `cloud-runners remove NAME [--dry-run]` | stop its work, then delete its deploy keys, secrets and local keys |
 | `cloud-runners keys [add NAME < PUB]` | the public keys that may enter running jobs |
 | `cloud-runners sync` / `publish` | the list and client to every machine; this repository to every account |
+| `cloud-runners check --fix` | repair what needs no person: old harness, missing secrets, keys or sources, machines, file rights |
+| `cloud-runners usage [--hours N]` | the most jobs at once and the waits, per account |
+| `cloud-runners test NAME` | how many jobs it really runs at once; raises its limit |
+| `cloud-runners release` | after a push to main: pull, test, install, publish, sync, check |
 
 An account needs a login (`gh auth login`) on each machine that uses it. A machine without one leaves the account out.
 
@@ -82,6 +86,14 @@ A run can carry env files and credentials:
   - The workflow decrypts them with the `ENV_AGE_KEY` secret. It masks every value in the public
     log before anything runs, and removes the files before the result is packed.
   - The ciphertext is visible in the run's inputs. It cannot be read without the secret.
+
+## Following runs
+
+A run is named by the 6 letters at the end of its id, its number or its link, and its account is found by itself.
+
+- `cloud-run runs [WORD] [--recent N]`: what runs and waits on every account.
+- `cloud-run show RUN`: its jobs, and how long each waited and ran. `cloud-run logs RUN --tail 40`: why it failed.
+- `cloud-run wait RUN ...`: until they end; exit 0 when all passed. `cloud-run cancel RUN ...` ends them.
 
 ## A shell into a running job
 

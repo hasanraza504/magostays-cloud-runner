@@ -8,8 +8,11 @@ only. Nothing here needs a server secret on GitHub.
   cloud-run run REPO RECIPE [--dir PATH | --ref REF] [--shards N] [--os IMG] [--node V]
                 [--timeout MIN] [--out DIR] [--json] [--runner NAME] [-- ARGS...]
   cloud-run add-source REPO [--runner NAME] [--force]   deploy key + harness secret (every pooled harness)
-  cloud-run logs RUN_ID [--runner NAME]                  decrypted step output
-  cloud-run cancel RUN_ID|URL                            end a run
+  cloud-run runs [WORD] [--recent N] [--json]            what runs and waits now, on every account
+  cloud-run show RUN                                     its jobs: state, how long each waited and ran
+  cloud-run wait RUN ... [--minutes N]                   until they end; exit 0 when all passed, 124 when time is up
+  cloud-run logs RUN [--tail N] [--runner NAME]          decrypted step output
+  cloud-run cancel RUN ...                               end runs
   cloud-run room [--json]                                free jobs of each pooled account
   cloud-run ps [--json]                                  jobs that can be entered now
   cloud-run ssh ID[/SHARD] [-- COMMAND ...]              a shell, or one command, in the checkout of a running job
@@ -21,6 +24,8 @@ build cache (jest, tsbuildinfo, eslint, $JARVIS_CI_CACHE) is age-encrypted to th
 key and kept as an asset of the harness's `cache` release. Set CLOUD_RUN_MIRROR_CACHE=1 to
 sync those blobs with ~/.cache/cloud-runner/<runner>/ around a run.
   cloud-run runners                                      configured harnesses
+
+RUN is the 6 letters at the end of a run's id, the whole id, GitHub's number or the link; the account is found by itself.
 
 Accounts: each GitHub account has its own limit of jobs at once. With "pool": [NAME, ...] in runners.json, a run
 without --runner goes to the account that can read the source and gets to it soonest. "jobs" (20) is how many an account
@@ -188,17 +193,80 @@ def pick_runner(repo, shards):
         return runner_config(None)
 
 
+HISTORY = os.path.expanduser("~/.cache/cloud-runner/history.jsonl")
+RUN_NAME = r"(?:\d{8}-\d{6}-)?[0-9a-f]{6}"
+
+
+def remember_run(**what):
+    """Note a run started here: GitHub's list has only its id, not the source or the recipe. Never stops a run."""
+    try:
+        os.makedirs(os.path.dirname(HISTORY), exist_ok=True)
+        if os.path.exists(HISTORY) and os.path.getsize(HISTORY) > 2_000_000:
+            live_write(HISTORY, "".join(Path(HISTORY).read_text().splitlines(True)[-4000:]), 0o600)
+        with open(HISTORY, "a") as f:
+            f.write(json.dumps(what) + "\n")
+    except OSError:
+        pass
+
+
+def remembered():
+    """{run id: what was noted}"""
+    out = {}
+    try:
+        for line in Path(HISTORY).read_text().splitlines():
+            try:
+                x = json.loads(line)
+                out[x["rid"]] = x
+            except (ValueError, KeyError):
+                pass
+    except OSError:
+        pass
+    return out
+
+
+def reachable():
+    """Every configured runner whose account is signed in here, the pooled ones first; a paused one can still have runs."""
+    cfg, users = json.loads(Path(CONFIG).read_text()), set(gh_users())
+    names = pooled(cfg)
+    return [runner_config(n) for n in [*names, *(n for n in cfg["runners"] if n not in names)] if cfg["runners"][n]["gh_user"] in users]
+
+
+def ask(r, path):
+    """The answer of the runner's harness, or None."""
+    p = gh(["api", f"repos/{r['harness']}/{path}"], r["gh_user"], check=False)
+    return json.loads(p.stdout) if p.returncode == 0 else None
+
+
+def side_by_side(f, items):
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        return list(pool.map(f, items))
+
+
 def runner_of(run):
-    """(runner, id) of a run given as its number or its link."""
+    """(runner, id) of a run given as its number, its link, its name or the end of its name."""
+    if re.fullmatch(RUN_NAME, run):
+        hits = {x["run"]: x["harness"] for rid, x in remembered().items() if rid.endswith(run)}
+        there = reachable()
+        for r in there:
+            for number, harness in hits.items():
+                if harness == r["harness"]:
+                    return r, str(number)
+        for r, got in zip(there, side_by_side(lambda r: ask(r, "actions/runs?per_page=100"), there)):
+            for x in (got or {}).get("workflow_runs", []):
+                if x["display_title"].endswith(run):
+                    return r, str(x["id"])
+        die(f"no run is called {run} among the newest; `cloud-run runs` shows them")
     m = re.search(r"github\.com/([^/\s]+/[^/\s]+)/actions/runs/(\d+)", run)
-    with open(CONFIG) as f:
-        cfg = json.load(f)
-    for n in pooled(cfg):
-        r = runner_config(n)
-        if m and m.group(1).lower() == r["harness"].lower():
-            return r, m.group(2)
-        if not m and gh(["api", f"repos/{r['harness']}/actions/runs/{run}", "-q", ".id"], r["gh_user"], check=False).returncode == 0:
-            return r, run
+    if m:
+        for n, r in json.loads(Path(CONFIG).read_text())["runners"].items():
+            if m[1].lower() == r["harness"].lower():
+                return runner_config(n), m[2]
+    elif run.isdigit():
+        there = reachable()
+        for r, got in zip(there, side_by_side(lambda r: ask(r, f"actions/runs/{run}"), there)):
+            if got:
+                return r, run
     die(f"no configured harness has run {run}")
 
 
@@ -1081,6 +1149,7 @@ def cmd_run(a):
         if not run_id:
             die("the dispatched run did not appear")
         print(f"cloud-run {rid}: run https://github.com/{r['harness']}/actions/runs/{run_id}", file=sys.stderr)
+        remember_run(rid=rid, run=run_id, harness=r["harness"], repo=repo, recipe=a.recipe, task=os.environ.get("ORBIT_TASK_ID"), at=int(started))
         last = None
         cached = {}
         while True:
@@ -1163,9 +1232,92 @@ def add_source(r, a):
 
 
 def cmd_cancel(a):
-    r, run_id = runner_of(a.run_id)
-    gh(["run", "cancel", run_id, "-R", r["harness"]], r["gh_user"])
-    print(f"cancelled {r['harness']} run {run_id}")
+    for run in a.run_id:
+        r, run_id = runner_of(run)
+        gh(["run", "cancel", run_id, "-R", r["harness"]], r["gh_user"])
+        print(f"cancelled {r['harness']} run {run_id}")
+
+
+def seconds_between(a, b=None):
+    """Seconds from one GitHub time to another, or to now."""
+    import calendar
+    at = lambda t: calendar.timegm(time.strptime(t, "%Y-%m-%dT%H:%M:%SZ"))  # noqa: E731
+    return max(0, int((at(b) if b else time.time()) - at(a)))
+
+
+def jobs_of(r, run_id):
+    return (ask(r, f"actions/runs/{run_id}/jobs?per_page=100") or {}).get("jobs", [])
+
+
+def cmd_runs(a):
+    known, there = remembered(), reachable()
+    lists = [(r, q) for r in there for q in ("status=in_progress&per_page=100", "status=queued&per_page=100",
+                                             *([f"status=completed&per_page={a.recent}"] if a.recent else []))]
+    found, silent = {}, set()
+    for (r, _), got in zip(lists, side_by_side(lambda x: ask(x[0], "actions/runs?" + x[1]), lists)):
+        if got is None:
+            silent.add(r["gh_user"])
+        for x in (got or {}).get("workflow_runs", []):
+            found[x["id"]] = (r, x)
+    rows = []
+    for r, x in found.values():
+        note = known.get(x["display_title"], {})
+        rows.append({"run": x["display_title"][-6:] if re.fullmatch(RUN_NAME, x["display_title"]) else str(x["id"]), "account": r["gh_user"],
+                     "state": x["conclusion"] or x["status"], "minutes": seconds_between(x["created_at"]) // 60, "repo": note.get("repo"),
+                     "recipe": note.get("recipe"), "task": note.get("task"), "url": x["html_url"], "_": (r, x)})
+    rows = sorted((x for x in rows if a.word.lower() in " ".join(str(v) for k, v in x.items() if k != "_").lower()), key=lambda x: x["minutes"])
+    active = [x for x in rows if x["_"][1]["status"] != "completed"]
+    for x, jobs in zip(active, side_by_side(lambda x: jobs_of(x["_"][0], x["_"][1]["id"]), active)):
+        x["running"], x["waiting"] = (sum(j["status"] == s for j in jobs) for s in ("in_progress", "queued"))
+    for x in rows:
+        del x["_"]
+    if a.json:
+        print(json.dumps(rows))
+    else:
+        for x in rows:
+            jobs = f"{x['running']} running, {x['waiting']} waiting" if "running" in x else ""
+            what = f"{x['repo']} {x['recipe']}" if x["repo"] else "(started on another machine)"
+            print(f"{x['run']:<12} {x['account']:<15} {x['state']:<12} {x['minutes']:>4} min  {jobs:<23} {what}" + (f" (task #{x['task']})" if x["task"] else ""))
+        print(f"{len(active)} active")
+    if silent:
+        print(f"cloud-run: no answer for {', '.join(sorted(silent))}", file=sys.stderr)
+    return 1 if silent else 0
+
+
+def show(r, run_id):
+    """Print a run and its jobs; its conclusion, or None while it goes on."""
+    x = ask(r, f"actions/runs/{run_id}") or die(f"{r['harness']} run {run_id} does not answer")
+    note = remembered().get(x["display_title"], {})
+    print(f"{x['display_title']}: {x['conclusion'] or x['status']}" + (f" · {note['repo']} {note['recipe']}" if note else "") + f" · {x['html_url']}")
+    for j in jobs_of(r, run_id):
+        began, ended = j.get("started_at"), j.get("completed_at")
+        if j["status"] == "queued" or not began:
+            took = f"waiting for {seconds_between(j['created_at'])}s"
+        else:
+            took = f"waited {seconds_between(j['created_at'], began)}s, " + (f"ran {seconds_between(began, ended)}s" if ended else f"running for {seconds_between(began)}s")
+        print(f"  {j['name']}: {j['conclusion'] or j['status']}, {took}")
+    if x["conclusion"] not in (None, "success"):
+        print(f"  why: cloud-run logs {run_id} --tail 40")
+    return x["conclusion"]
+
+
+def cmd_show(a):
+    show(*runner_of(a.run_id))
+
+
+def cmd_wait(a):
+    left, until, bad = {run: (*runner_of(run), {}) for run in dict.fromkeys(a.run_id)}, time.time() + a.minutes * 60, 0
+    while left:
+        for run, (r, run_id, cached) in list(left.items()):
+            if poll_run(r, run_id, cached)["status"] == "completed":
+                bad += show(r, run_id) != "success"
+                del left[run]
+        if left and time.time() >= until:
+            print(f"still going after {a.minutes} min: {', '.join(left)}")
+            return 124
+        if left:
+            time.sleep(min(10, max(0, until - time.time())))
+    return 1 if bad else 0
 
 
 def cmd_room(a):
@@ -1190,7 +1342,8 @@ def cmd_logs(a):
             d = os.path.join(t, "x", os.path.basename(os.path.dirname(f)))
             unpack(f, r["key"], d)
             print(f"\n######## {os.path.basename(os.path.dirname(f))}")
-            print(open(os.path.join(d, "log"), errors="replace").read())
+            text = Path(d, "log").read_text(errors="replace")
+            print("\n".join(text.splitlines()[-a.tail:]) if a.tail else text)
 
 
 def main():
@@ -1225,8 +1378,17 @@ def main():
     lp = sub.add_parser("logs", help="print a run's decrypted step output")
     lp.add_argument("run_id")
     lp.add_argument("--runner")
-    xp = sub.add_parser("cancel", help="end a run")
-    xp.add_argument("run_id", help="its number or link")
+    lp.add_argument("--tail", type=int, default=0, metavar="N", help="only the last N lines of each job")
+    for name, text in (("cancel", "end runs"), ("wait", "wait until runs end")):
+        xp = sub.add_parser(name, help=text)
+        xp.add_argument("run_id", nargs="+", metavar="RUN", help="its last 6 letters, number or link")
+    xp.add_argument("--minutes", type=float, default=60)
+    xp = sub.add_parser("show", help="a run's jobs")
+    xp.add_argument("run_id", metavar="RUN")
+    xp = sub.add_parser("runs", help="active runs on every account")
+    xp.add_argument("word", nargs="?", default="", help="only lines with this word: a repo, task, account or state")
+    xp.add_argument("--recent", type=int, default=0, choices=range(0, 101), metavar="N", help="also the last N finished runs of each account")
+    xp.add_argument("--json", action="store_true")
     mp = sub.add_parser("room", help="free jobs of each pooled account")
     mp.add_argument("--json", action="store_true")
     sub.add_parser("runners", help="list configured harnesses")
@@ -1261,6 +1423,8 @@ def main():
         cmd_logs(a)
     elif a.cmd == "cancel":
         cmd_cancel(a)
+    elif a.cmd in ("runs", "show", "wait"):
+        sys.exit({"runs": cmd_runs, "show": cmd_show, "wait": cmd_wait}[a.cmd](a))
     elif a.cmd == "room":
         cmd_room(a)
     elif a.cmd == "cache":

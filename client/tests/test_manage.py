@@ -147,6 +147,57 @@ class ManageTest(unittest.TestCase):
             r = manage.push("h1", json.dumps(body))
         self.assertEqual((r.stdout, r.returncode), ("apply True\n", 0), r.stderr)
 
+    def test_a_repair_leaves_a_paused_account_paused(self):
+        cfg = manage.load()
+        cfg["managed"], cfg["pool"] = ["m", "m-2"], ["m"]
+        manage.store(cfg)
+        done = []
+        with mock.patch.object(manage, "model", lambda c: ("sha", set())), mock.patch.object(manage, "cmd_sync", lambda c: done.append("sync")), \
+                mock.patch.object(manage, "publish", lambda c, r: done.append(len(r))), \
+                mock.patch.object(manage, "problems", lambda c, n, *w: ["its harness is old", "secret X is missing"] if n == "m-2" else []), \
+                mock.patch.object(manage, "cmd_add", lambda c, a, work: done.append((a.login, work)) or manage.die("no")):
+            self.quiet(manage.fix, cfg)
+        self.assertEqual(done, [2, ("two", False), "sync"])
+
+    def test_the_most_at_once(self):
+        self.assertEqual(manage.peak([(0, 10, 0), (5, 15, 1), (10, 20, 2), (12, None, 0)], 30), (3, 12))
+        self.assertIn("3 jobs, at most 2 at once", manage.summary([(0, 10, 0), (5, 15, 1), (10, 20, 60)], 30))
+        self.assertEqual(manage.summary([], 1), "no jobs")
+
+    def test_usage_keeps_finished_runs_and_leaves_requests_for_others(self):
+        asked, left = [], [5000]
+        job = json.dumps({"created_at": "2026-12-25T10:00:00Z", "started_at": "2026-12-25T10:00:05Z", "completed_at": "2026-12-25T10:01:00Z"})
+
+        def api(path, user, jq=None, method=None):
+            asked.append(path)
+            if path == "rate_limit":
+                return str(left[0])
+            if path.startswith("users/"):
+                return f"{user}/runner"
+            return job if "/jobs" in path else f"{user}/runner {user}1 completed\n{user}/runner {user}2 in_progress"
+        (self.dir / "c").mkdir()
+        with mock.patch.object(manage, "api", api), mock.patch.object(manage.run, "ROOM_FILE", str(self.dir / "c" / "room.json")):
+            code, out = self.quiet(manage.cmd_usage, manage.load(), 4)
+            self.assertEqual((code, sum("/jobs" in x for x in asked)), (0, 4))
+            self.assertIn("4 jobs, at most 4 at once", out)
+            asked.clear()
+            self.quiet(manage.cmd_usage, manage.load(), 4)
+            self.assertEqual(sum("/jobs" in x for x in asked), 2)
+            left[0] = manage.SPARE
+            asked.clear()
+            code, out = self.quiet(manage.cmd_usage, manage.load(), 4)
+            self.assertEqual((code, sum("/jobs" in x for x in asked)), (1, 0))
+            self.assertIn("1 run(s) not counted", out)
+
+    def test_a_capacity_test_raises_the_limit_only(self):
+        job = lambda i: {"created_at": "2026-12-25T10:00:00Z", "started_at": f"2026-12-25T10:00:0{i}Z", "completed_at": "2026-12-25T10:01:00Z"}  # noqa: E731
+        for jobs, busy, code, limit in ((8, 1, 1, 5), (8, 0, 0, 8), (3, 0, 0, 8)):
+            with mock.patch.object(manage.run, "account_now", lambda r, s: {"jobs": busy}), mock.patch.object(manage, "cmd_sync", lambda c: []), \
+                    mock.patch.object(manage, "sh", lambda *a, **k: subprocess.CompletedProcess([], 0, "", "https://github.com/two/runner/actions/runs/7")), \
+                    mock.patch.object(manage.run, "jobs_of", lambda r, i: [job(x) for x in range(jobs)]):
+                self.assertEqual(self.quiet(manage.cmd_test, manage.load(), argparse.Namespace(name="two", jobs=20, force=False))[0], code)
+            self.assertEqual(self.saved()["runners"]["m-2"]["jobs"], limit)
+
 
 if __name__ == "__main__":
     unittest.main()

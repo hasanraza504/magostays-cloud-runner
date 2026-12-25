@@ -43,7 +43,8 @@ class CacheBehaviorTests(unittest.TestCase):
              mock.patch.object(cloud, "collect_results"), \
              mock.patch.object(cloud, "summarize", return_value=summary):
             with self.assertRaises(SystemExit) as exit_status:
-                cloud.cmd_run(args)
+                with mock.patch.object(cloud, "remember_run"), mock.patch.object(cloud, "refresh_accounts"):
+                    cloud.cmd_run(args)
         self.assertEqual(exit_status.exception.code, 0)
         self.assertIn("cache=on", calls[0])
         self.assertEqual(push.call_count, int(mirror))

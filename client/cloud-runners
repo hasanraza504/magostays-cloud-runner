@@ -5,7 +5,9 @@ One machine, the manager, holds the list; it is the one with "hosts" in runners.
 sends every command there and then fetches the new list; `cloud-run run` there also fetches it every 10 minutes.
 
   cloud-runners list                        the accounts, what they run now, and which machine uses which
-  cloud-runners check [NAME]                is every account complete, up to date and safe? exit 1 when not
+  cloud-runners check [NAME] [--fix]        is every account complete, up to date and safe? exit 1 when not. --fix repairs what it can
+  cloud-runners usage [--hours N]           the most jobs at once and how long jobs waited, per account
+  cloud-runners test NAME [--jobs N]        how many jobs does it really run at once? Its limit is raised to that
   cloud-runners add LOGIN [--jobs N] [--keep N] [--token-stdin]
                                             set an account up, prove it with a run, then share work with it. Again: repair
   cloud-runners pause NAME                  no new runs for it; everything stays in place
@@ -14,6 +16,7 @@ sends every command there and then fetches the new list; `cloud-run run` there a
   cloud-runners keys [add NAME < PUB | remove NAME]      who may ssh into a running job
   cloud-runners sync                        give every machine this list and this client
   cloud-runners publish                     push the harness to every account
+  cloud-runners release                     after a push to main: pull, test, install here, publish, sync, check
 
 Each account has its own copy of the harness, its own cache and env keys and its own read-only deploy key per source, so one can
 be removed without touching the others. Logins are never copied between machines: --token-stdin installs the token you give.
@@ -21,6 +24,7 @@ be removed without touching the others. Logins are never copied between machines
 import argparse
 import base64
 import concurrent.futures
+import datetime
 import fcntl
 import hashlib
 import importlib.util
@@ -265,6 +269,136 @@ def model(cfg):
         {s for s in secrets(first) or () if s.startswith("SRC_KEY_")}
 
 
+def fix(cfg, name=None):
+    """Repair what cmd_check can find, as far as no person is needed."""
+    for f in [*KEYS.glob("*.agekey"), CONFIG]:
+        f.chmod(0o600)
+    names = [account(cfg, name)[0]] if name else managed(cfg)
+    if any("harness" in x for n in names for x in problems(cfg, n, model(cfg)[0])):
+        publish(cfg, [cfg["runners"][n] for n in managed(cfg)])
+    want = model(cfg)
+    for n in names:
+        if problems(cfg, n, *want):
+            try:
+                cmd_add(cfg, argparse.Namespace(login=cfg["runners"][n]["gh_user"], jobs=None, keep=None, token_stdin=False), work=n in cfg.get("pool", []))
+            except SystemExit:   # it said why; the others may still be repaired
+                pass
+    cmd_sync(cfg)
+
+
+def times(j):
+    """(start, end, seconds waited) of one job of GitHub's list; an unfinished one has no end."""
+    at = lambda k: datetime.datetime.fromisoformat(j[k].replace("Z", "+00:00")).timestamp()  # noqa: E731
+    return at("started_at"), at("completed_at") if j.get("completed_at") else None, max(0, at("started_at") - at("created_at"))
+
+
+def peak(jobs, now):
+    """(most at once, when)"""
+    n = most = when = 0
+    for t, d in sorted([(s, 1) for s, _, _ in jobs] + [(e or now, -1) for _, e, _ in jobs]):
+        n += d
+        if n > most:
+            most, when = n, t
+    return most, when
+
+
+SPARE = 1500   # requests an hour that usage leaves for runs and releases
+
+
+def cmd_usage(cfg, hours):
+    """All jobs of the accounts, app builds included. A finished run is asked for once and then kept."""
+    now, kept = time.time(), Path(run.ROOM_FILE).with_name("usage.json")
+    try:
+        known = {k: v for k, v in json.loads(kept.read_text()).items() if v["at"] > now - 8 * 86400}
+    except (OSError, ValueError, KeyError):
+        known = {}
+    z = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))  # noqa: E731
+    everything, gaps = [], False
+    with concurrent.futures.ThreadPoolExecutor(10) as pool:
+        for n in managed(cfg):
+            user = cfg["runners"][n]["gh_user"]
+            if not signed_in(user):
+                print(f"{n:<14} {user:<16} not signed in here")
+                continue
+            repos = (api(f"users/{user}/repos?per_page=100", user, ".[].full_name") or "").split()
+            asked = [f"repos/{x}/actions/runs?per_page=100&created={z(now - min(h + 4, hours) * 3600)}..{z(now - h * 3600)}"
+                     for x in repos for h in range(0, hours, 4)]
+            lines = [x for got in pool.map(lambda p: api(p, user, r'.workflow_runs[]|"\(.repository.full_name) \(.id) \(.status)"') or "", asked) for x in got.splitlines()]
+            runs = {i: (repo, state) for repo, i, state in (x.split() for x in lines)}
+            new = [i for i in runs if i not in known]
+            left = int(api("rate_limit", user, ".resources.core.remaining") or 0) - SPARE
+            missed = new[max(0, left):]
+
+            def look(i):
+                got = api(f"repos/{runs[i][0]}/actions/runs/{i}/jobs?per_page=100", user, ".jobs[]|select(.runner_name)|{created_at,started_at,completed_at}")
+                return None if got is None else [times(json.loads(x)) for x in got.splitlines()]
+            jobs = [tuple(j) for i in runs if i in known for j in known[i]["jobs"]]
+            for i, got in zip(new[:max(0, left)], pool.map(look, new[:max(0, left)])):
+                if got is None:
+                    missed.append(i)
+                    continue
+                jobs += got
+                if runs[i][1] == "completed":
+                    known[i] = {"at": now, "jobs": got}
+            everything += jobs
+            gaps = gaps or bool(missed)
+            print(f"{n:<14} {user:<16} " + summary(jobs, now) + (f"; {len(missed)} run(s) not counted" if missed else ""))
+    save(kept, json.dumps(known))
+    print(f"{'together':<31} " + summary(everything, now) + f"; last {hours} h")
+    return 1 if gaps else 0
+
+
+def summary(jobs, now):
+    if not jobs:
+        return "no jobs"
+    most, when = peak(jobs, now)
+    wait = sorted(j[2] for j in jobs)
+    return f"{len(jobs)} jobs, at most {most} at once ({time.strftime('%d %b %H:%M', time.localtime(when))}), waited " \
+           f"{wait[len(wait) // 2]:.0f}s typically, {wait[int(len(wait) * .95)]:.0f}s for the slowest 5%, {wait[-1]:.0f}s at worst"
+
+
+def cmd_test(cfg, a):
+    """Start N jobs at once on one account and count how many run together."""
+    name, r = account(cfg, a.name)
+    busy = run.account_now(r, {})["jobs"]
+    if busy and not a.force:
+        die(f"{name} has {busy} job(s), so a test would hold them up and count too few. Later, or with --force", 1)
+    with tempfile.TemporaryDirectory() as t:
+        p = sh([sys.executable, str(HERE / "cloud-run"), "run", r["harness"], "cmd", "--runner", name, "--ref", "main", "--node", "none", "--no-cache",
+                "--timeout", "5", "--shards", str(a.jobs), "--reports-only", "--out", t, "--", "sleep 30"], timeout=1200, env=dict(os.environ, CLOUD_RUN_LIVE="0"))
+    number = re.search(r"/actions/runs/(\d+)", p.stderr)
+    if p.returncode or not number:
+        die(f"{name}: the test run failed: {p.stderr.strip()[-300:]}", 1)
+    jobs = [times(j) for j in run.jobs_of(r, number[1])]
+    most = peak(jobs, time.time())[0]
+    print(f"{name} ({r['gh_user']}): {most} of {a.jobs} jobs ran at once, the last one waited {max(j[2] for j in jobs):.0f}s")
+    if most > r.get("jobs", 20):
+        r["jobs"] = most
+        store(cfg)
+        print(f"{name}: its limit is now {most}")
+        return 1 if cmd_sync(cfg) else 0
+    if most < min(a.jobs, r.get("jobs", 20)):
+        print(f"{name}: its limit is set to {r.get('jobs', 20)}; to lower it: cloud-runners add {r['gh_user']} --jobs {most}")
+    return 0
+
+
+def cmd_release(cfg):
+    """Bring what is on main everywhere. The new program does the second half."""
+    d = cfg.get("source") or die('runners.json names no "source", the checkout of the harness')
+    for step in (["git", "-C", d, "pull", "-q", "--ff-only"], [sys.executable, "-B", "-W", "ignore", "-m", "unittest", "discover", "-s", f"{d}/client/tests"]):
+        p = sh(step, cwd=d, stdin=subprocess.DEVNULL)
+        if p.returncode:
+            die(f"nothing was released: {(p.stderr or p.stdout).strip()[-1500:]}", 1)
+    print(f"{sh(['git', '-C', d, 'log', '--oneline', '-1']).stdout.strip()}: tests passed")
+    for p in PROGRAMS:
+        save(Path("/usr/local/bin") / p, Path(d, "client", p).read_text(), 0o755)
+    for step in ("publish", "sync", "check"):
+        code = subprocess.run(["/usr/local/bin/cloud-runners", step], stdin=subprocess.DEVNULL).returncode
+        if code:
+            die(f"installed here, but `cloud-runners {step}` failed; `cloud-runners release` again continues", code)
+    return 0
+
+
 def cmd_check(cfg, name=None):
     names = [account(cfg, name)[0]] if name else managed(cfg)
     head, want = model(cfg)
@@ -310,7 +444,8 @@ gh auth token --user {user} >/dev/null'''
     return sh(cmd, input=token, timeout=60)
 
 
-def cmd_add(cfg, a):
+def cmd_add(cfg, a, work=True):
+    """WORK: put it in the pool when it is complete; a repair leaves a paused account paused."""
     user = a.login
     if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", user):
         die("that is not a GitHub login")
@@ -340,6 +475,8 @@ def cmd_add(cfg, a):
     print(f"{name}: {repo}")
     if (api(f"repos/{repo}", user, ".full_name") or "").lower() != repo.lower():
         run.gh(["repo", "create", repo, "--public", "--description", "Runs checks on GitHub's runners with private, encrypted output"], user)
+    if api(f"repos/{repo}/actions/permissions", user, ".enabled") == "false":   # `remove` switches it off
+        run.gh(["api", "-X", "PUT", f"repos/{repo}/actions/permissions", "-F", "enabled=true"], user)
     if name != cfg["default"]:
         for secret, kind in SECRETS.items():
             key = KEYS / f"{name}-{kind}.agekey"
@@ -380,7 +517,8 @@ def cmd_add(cfg, a):
     if p.returncode:
         die(f"{name}: its test run failed, so it gets no work: {p.stderr.strip()[-300:]}", 1)
     print(f"{name}: a test run on {probe} passed")
-    cfg["pool"] = [*cfg.get("pool", []), *([name] if name not in cfg.get("pool", []) else [])]
+    if work:
+        cfg["pool"] = [*cfg.get("pool", []), *([name] if name not in cfg.get("pool", []) else [])]
     store(cfg)
     return 1 if cmd_sync(cfg) else 0
 
@@ -479,9 +617,17 @@ def cmd_keys(cfg, a):
 def main():
     p = argparse.ArgumentParser(prog="cloud-runners", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("list", "sync", "publish", "export", "apply", "pull"):
+    for name in ("list", "sync", "publish", "export", "apply", "pull", "release"):
         sub.add_parser(name)
-    sub.add_parser("check").add_argument("name", nargs="?")
+    q = sub.add_parser("check")
+    q.add_argument("name", nargs="?")
+    q.add_argument("--fix", action="store_true")
+    q = sub.add_parser("usage")
+    q.add_argument("--hours", type=int, default=6, choices=range(1, 169), metavar="N")
+    q = sub.add_parser("test")
+    q.add_argument("name")
+    q.add_argument("--jobs", type=int, default=20, choices=range(2, 65), metavar="N")
+    q.add_argument("--force", action="store_true", help="also while it has other jobs")
     q = sub.add_parser("add")
     q.add_argument("login")
     q.add_argument("--jobs", type=int, choices=range(1, 501), metavar="N", help="jobs it runs at once; more is noticed by itself (5)")
@@ -504,19 +650,29 @@ def main():
         return pull(cfg)
     if cfg.get("manager"):   # asked elsewhere: the manager does it, then this machine takes the new list
         code = subprocess.run(["ssh", "-o", "BatchMode=yes", cfg["manager"], shlex.join(["cloud-runners", *sys.argv[1:]])]).returncode
-        if a.cmd in ("add", "pause", "resume", "remove", "sync"):
+        if a.cmd in ("add", "pause", "resume", "remove", "sync", "test", "release") or getattr(a, "fix", False):
             pull(cfg)
         return code
     if a.cmd == "export":
         return print(json.dumps(shared(cfg)))
     if a.cmd == "list":
         return cmd_list(cfg)
+    if a.cmd == "usage":
+        return cmd_usage(cfg, a.hours)
+    if a.cmd == "release":
+        return cmd_release(cfg)
     if a.cmd == "check":
+        if a.fix:
+            with locked():
+                fix(load(), a.name)
+            cfg = load()
         return cmd_check(cfg, a.name)
     with locked():
         cfg = load()
         if a.cmd == "add":
             return cmd_add(cfg, a)
+        if a.cmd == "test":
+            return cmd_test(cfg, a)
         if a.cmd == "remove":
             return cmd_remove(cfg, a)
         if a.cmd == "keys":
