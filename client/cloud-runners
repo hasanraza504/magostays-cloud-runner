@@ -389,7 +389,7 @@ def cmd_release(cfg):
         p = sh(step, cwd=d, stdin=subprocess.DEVNULL)
         if p.returncode:
             die(f"nothing was released: {(p.stderr or p.stdout).strip()[-1500:]}", 1)
-    print(f"{sh(['git', '-C', d, 'log', '--oneline', '-1']).stdout.strip()}: tests passed")
+    print(f"{sh(['git', '-C', d, 'log', '--oneline', '-1']).stdout.strip()}: tests passed", flush=True)
     for p in PROGRAMS:
         save(Path("/usr/local/bin") / p, Path(d, "client", p).read_text(), 0o755)
     for step in ("publish", "sync", "check"):

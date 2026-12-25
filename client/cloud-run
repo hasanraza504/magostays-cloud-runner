@@ -1265,7 +1265,7 @@ def cmd_runs(a):
         rows.append({"run": x["display_title"][-6:] if re.fullmatch(RUN_NAME, x["display_title"]) else str(x["id"]), "account": r["gh_user"],
                      "state": x["conclusion"] or x["status"], "minutes": seconds_between(x["created_at"]) // 60, "repo": note.get("repo"),
                      "recipe": note.get("recipe"), "task": note.get("task"), "url": x["html_url"], "_": (r, x)})
-    rows = sorted((x for x in rows if a.word.lower() in " ".join(str(v) for k, v in x.items() if k != "_").lower()), key=lambda x: x["minutes"])
+    rows = sorted((x for x in rows if a.word.lower() in " ".join(str(v) for k, v in x.items() if k not in ("_", "url")).lower()), key=lambda x: x["minutes"])
     active = [x for x in rows if x["_"][1]["status"] != "completed"]
     for x, jobs in zip(active, side_by_side(lambda x: jobs_of(x["_"][0], x["_"][1]["id"]), active)):
         x["running"], x["waiting"] = (sum(j["status"] == s for j in jobs) for s in ("in_progress", "queued"))
@@ -1276,7 +1276,7 @@ def cmd_runs(a):
     else:
         for x in rows:
             jobs = f"{x['running']} running, {x['waiting']} waiting" if "running" in x else ""
-            what = f"{x['repo']} {x['recipe']}" if x["repo"] else "(started on another machine)"
+            what = f"{x['repo']} {x['recipe']}" if x["repo"] else "(not noted on this machine)"
             print(f"{x['run']:<12} {x['account']:<15} {x['state']:<12} {x['minutes']:>4} min  {jobs:<23} {what}" + (f" (task #{x['task']})" if x["task"] else ""))
         print(f"{len(active)} active")
     if silent:

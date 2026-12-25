@@ -60,12 +60,12 @@ class RunsTest(unittest.TestCase):
         self.assertEqual((r["harness"], number, self.asked), ("one/runner", "7", []))
 
     def test_the_list(self):
-        self.assertIn("(started on another machine)", self.out(client.cmd_runs, word="", recent=0, json=False)[1])
+        self.assertIn("(not noted on this machine)", self.out(client.cmd_runs, word="", recent=0, json=False)[1])
         client.remember_run(rid=RUN["display_title"], run=RUN["id"], harness="two/runner", repo="o/r", recipe="jest", task="9")
         code, text = self.out(client.cmd_runs, word="", recent=0, json=False)
         self.assertEqual(code, 0)
         self.assertRegex(text, r"abcdef +two +in_progress .*1 running, 1 waiting +o/r jest \(task #9\)\n1 active")
-        self.assertEqual(self.out(client.cmd_runs, word="nothing", recent=0, json=False)[1], "0 active\n")
+        self.assertEqual(self.out(client.cmd_runs, word="github", recent=0, json=False)[1], "0 active\n")
         self.assertEqual(json.loads(self.out(client.cmd_runs, word="O/R", recent=0, json=True)[1])[0]["waiting"], 1)
         with mock.patch.object(client, "ask", lambda r, p: None):
             self.assertEqual(self.out(client.cmd_runs, word="", recent=0, json=False)[0], 1)
