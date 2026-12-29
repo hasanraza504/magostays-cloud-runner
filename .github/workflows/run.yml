@@ -119,6 +119,11 @@ jobs:
           [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::repo must be owner/name"; exit 1; }
           echo "secret=SRC_KEY_$(printf '%s' "$REPO" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9' '_')" >> "$GITHUB_OUTPUT"
       - name: Check out the source
+        # GitHub's network sometimes hangs here until the job's own limit (29 Dec 2026: 15 minutes, normal is
+        # 2 s, the slowest good one 97 s). So the first try gets 3 minutes, and the next step tries once more.
+        id: checkout
+        timeout-minutes: 3
+        continue-on-error: true
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repo }}
@@ -128,6 +133,16 @@ jobs:
           ssh-key: ${{ secrets[steps.src.outputs.secret] }}
           path: src
           # Kept only for the history fetch below, which removes it again.
+          persist-credentials: ${{ inputs.recipe == 'suite' }}
+      - name: Check out the source again
+        if: steps.checkout.outcome != 'success'
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets[steps.src.outputs.secret] }}
+          path: src
           persist-credentials: ${{ inputs.recipe == 'suite' }}
       - name: Fetch the history
         # jarvis-ci suites read the history: the secrets suites scan every commit, and
