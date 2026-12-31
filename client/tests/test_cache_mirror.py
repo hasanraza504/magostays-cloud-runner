@@ -21,11 +21,11 @@ class CacheBehaviorTests(unittest.TestCase):
             calls.append(args)
             if args[:2] == ["workflow", "run"]:
                 self.correlation = next(arg for arg in args if arg.startswith("correlation=")).split("=", 1)[1]
-                return SimpleNamespace(stdout="")
+                return SimpleNamespace(returncode=0, stdout="")
             if args[:2] == ["run", "list"]:
-                return SimpleNamespace(stdout=json.dumps([{"databaseId": 1, "displayTitle": self.correlation}]))
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"databaseId": 1, "displayTitle": self.correlation}]))
             if args[:2] == ["run", "view"]:
-                return SimpleNamespace(stdout=json.dumps({"status": "completed", "conclusion": "success", "jobs": []}))
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "completed", "conclusion": "success", "jobs": []}))
             raise AssertionError(args)
 
         args = SimpleNamespace(runner=None, ref="abc", repo="Private/repo", dir=None, shards=1,

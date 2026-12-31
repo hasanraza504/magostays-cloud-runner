@@ -346,6 +346,16 @@ def gh(args, user, check=True, stdin=None):
     return p
 
 
+def dispatch(cmd, user):
+    """Start a run. False: GitHub answered with a server error, so nobody knows yet whether the run exists."""
+    p = gh(cmd, user, check=False)
+    if p.returncode and not re.search(r"\bHTTP 5\d\d\b", p.stderr):
+        die(f"gh {' '.join(cmd[:3])}: {p.stderr.strip()[:300]}")
+    if p.returncode:
+        print(f"  GitHub could not confirm the start: {p.stderr.strip()[:200]}", file=sys.stderr)
+    return not p.returncode
+
+
 def gh_users():
     p = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
     return re.findall(r"account (\S+)", p.stdout + p.stderr)
@@ -1182,8 +1192,9 @@ def cmd_run(a):
             cmd += ["--ref", os.environ["CLOUD_RUN_HARNESS_REF"]]
         for k, v in fields.items():
             cmd += ["-f", f"{k}={v}"]
-        gh(cmd, r["gh_user"])
-        dispatched, redispatched, going = time.monotonic(), False, True
+        confirmed = dispatch(cmd, r["gh_user"])
+        dispatched = sent = time.monotonic()
+        redispatched, going = 0, True
         run_id = None
         for _ in range(60):
             runs = json.loads(gh(["run", "list", "-R", r["harness"], "-w", "run.yml", "-L", "100",
@@ -1193,10 +1204,11 @@ def cmd_run(a):
                 break
             # GitHub sometimes holds one run of a burst of dispatches in "queued", titled "Run", for about
             # 13 minutes. A second dispatch with the same id starts at once; the late run is ignored.
-            if not redispatched and time.monotonic() - dispatched >= REDISPATCH_SECONDS:
+            # After a server error the run is looked for first in the same way, then asked for up to three more times.
+            if redispatched < (1 if confirmed else 3) and time.monotonic() - sent >= REDISPATCH_SECONDS:
                 print(f"cloud-run {rid}: run not visible after {REDISPATCH_SECONDS}s, dispatching again", file=sys.stderr)
-                gh(cmd, r["gh_user"])
-                redispatched = True
+                confirmed = dispatch(cmd, r["gh_user"])
+                redispatched, sent = redispatched + 1, time.monotonic()
             time.sleep(5)
         if not run_id:
             die(f"the dispatched run did not appear within {int(time.monotonic() - dispatched)}s. GitHub may still start it: cloud-run show {rid[-6:]}")

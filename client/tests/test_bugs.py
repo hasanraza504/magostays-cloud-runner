@@ -44,6 +44,7 @@ class RunTest(unittest.TestCase):
         self.tmp, self.calls = Path(tmp.name), []
         self.appear = 0      # listings before the run is seen
         self.delete = (0, "")
+        self.answers = []    # what GitHub says to each request to start a run; nothing left means it accepts
         self.late = []
         self.report = {"tests": {"total": 3, "failed": 0}, "type_errors": None, "failed_tests": []}
         for p in (mock.patch.object(client, "SNAPSHOTS", str(self.tmp / "snapshots")), mock.patch.object(client, "HISTORY", str(self.tmp / "h")),
@@ -71,6 +72,8 @@ class RunTest(unittest.TestCase):
         if args[:2] == ["workflow", "run"]:
             self.rid = next(x for x in args if x.startswith("correlation="))[12:]
             self.calls.append("dispatch")
+            if self.answers:
+                return subprocess.CompletedProcess([], 1, "", self.answers.pop(0))
         elif args[:2] == ["run", "list"]:
             self.appear -= 1
             out = json.dumps([{"databaseId": 5, "displayTitle": self.rid}] if self.appear < 0 else [])
@@ -98,6 +101,30 @@ class RunTest(unittest.TestCase):
     def test_the_snapshot_goes_with_the_run_also_without_the_checkout(self):
         self.assertEqual(self.go()[0], 0)
         self.assertEqual((self.calls[-1], self.kept()), (f"delete repos/O/r/git/refs/cloud-runner/{self.rid}", []))
+
+    SERVER_ERROR = "could not create workflow dispatch event: HTTP 500: Failed to run workflow dispatch (https://api.github.com/x)"
+
+    def test_a_server_error_at_the_start_is_tried_again(self):
+        self.answers, self.appear = [self.SERVER_ERROR] * 2, 3
+        code, text = self.go()
+        self.assertEqual((code, self.calls.count("dispatch")), (0, 3), text)
+        self.assertIn("GitHub could not confirm the start", text)
+
+    def test_a_run_that_started_despite_the_server_error_is_not_started_twice(self):
+        self.answers = [self.SERVER_ERROR]
+        code, text = self.go()
+        self.assertEqual((code, self.calls.count("dispatch")), (0, 1), text)
+
+    def test_lasting_server_errors_end_the_run(self):
+        self.answers, self.appear = [self.SERVER_ERROR] * 99, 999
+        code, text = self.go()
+        self.assertEqual((code, self.calls.count("dispatch")), (2, 4), text)
+
+    def test_a_refused_start_is_not_tried_again(self):
+        self.answers = ["could not create workflow dispatch event: HTTP 422: Unexpected inputs provided"]
+        code, text = self.go()
+        self.assertEqual((code, self.calls.count("dispatch")), (2, 1), text)
+        self.assertIn("HTTP 422", text)
 
     def test_a_failed_delete_is_done_by_a_later_run(self):
         self.delete = (1, "HTTP 502")
